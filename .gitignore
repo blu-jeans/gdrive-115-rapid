@@ -1,0 +1,15 @@
+# >>> OpenCode runtime >>>
+.opencode/plans/
+.opencode/state/
+.opencode/local/
+.opencode/tmp/
+# <<< OpenCode runtime <<<
+
+.venv/
+__pycache__/
+*.db
+*.csv
+
+# 本地项目文档与 agent 规则不公开
+/AGENTS.md
+/docs/

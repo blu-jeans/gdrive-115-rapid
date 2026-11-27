@@ -1,0 +1,295 @@
+# gdrive-115-rapid
+
+把 Google Drive（个人盘或团队盘）里的文件**只用秒传**转存到 115 网盘。
+
+- 能秒传的：直接在 115 落地，目录结构与 Google 保持一致。
+- 不能秒传的：**不上传任何数据**，立即跳过并记录到清单。
+- 全程不下载整个文件：SHA1 由 Google Drive 直接提供；115 要求二次校验时，只读取它指定的一小段字节（通常几十到几百 KB）。
+
+## 工作原理
+
+```
+Google Drive ──(rclone lsjson：路径/大小/SHA1，一次性拉取)──> 本地 SQLite 快照
+                                                                 │
+                     ┌───────────────────────────────────────────┘
+                     ▼
+        115 initupload（fileid=SHA1, filesize, path）
+          ├─ status 2 → 秒传成功，记 ok
+          ├─ status 7 → 115 指定一个字节范围 → rclone 从 Google 按范围读取
+          │             → 计算 SHA1 后再次提交 → 通常返回 2
+          └─ status 1 → 需要真实上传 → 放弃，记 not_instant
+```
+
+- 115 端调用的是 115 客户端接口，基于 [p115client](https://github.com/ChenyangGao/p115client)，用扫码得到的 cookie 登录，**不需要申请 115 开放平台**。
+- 115 的所有调用全局限速，默认每秒最多 3 次（上限 5 次）。
+- 进度保存在 SQLite 中，中断后重新执行会从中断处继续。
+
+## 环境要求
+
+| 依赖 | 说明 |
+|---|---|
+| Python ≥ 3.12 | p115client 要求 |
+| [rclone](https://rclone.org/downloads/) | 建议使用最新版（已在 v1.76.0 上验证） |
+| Google Cloud 账号 | 用于创建自己的 OAuth 客户端（必需，见下文） |
+| 115 账号 + 手机 App | 用于扫码登录 |
+
+已在 Linux 上验证；macOS 应该可以直接用，Windows 未验证（命令中的 `.venv/bin/python` 要换成 `.venv\Scripts\python`）。
+
+## 安装
+
+```bash
+git clone https://github.com/ResidualBlood/gdrive-115-rapid.git
+cd gdrive-115-rapid
+python3 -m venv .venv            # 或 uv venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+安装 rclone：
+
+```bash
+curl https://rclone.org/install.sh | sudo bash   # Linux/macOS，其他方式见 rclone 官网
+rclone version
+```
+
+## 第 1 步：创建 Google OAuth 客户端（必需）
+
+rclone 自带的公共 client_id 是所有用户共享的，配额经常被打满（日志中出现 `403 rateLimitExceeded`，扫描和读取会非常慢），并且 **rclone 官方已宣布它会在 2026 年停用**。请务必创建自己的客户端：
+
+1. 打开 [Google Cloud Console](https://console.cloud.google.com/)，新建一个项目（名字随意）。
+2. 进入 **API 和服务 → 库**，搜索 `Google Drive API`，点击 **启用**。
+3. 进入 **Google Auth Platform**（或"API 和服务 → OAuth 同意屏幕"），点击 **开始**：
+   - 应用名称：随意，如 `gd115`；用户支持邮箱：填自己的邮箱。
+   - 受众（Audience）：选 **外部（External）**。
+   - 联系信息：填自己的邮箱，同意条款后创建。
+4. **受众（Audience）** 页面 → **添加用户**，把要访问网盘的 Google 账号加为测试用户。
+5. **客户端（Clients）** 页面 → **创建客户端**：应用类型选 **桌面应用（Desktop app）**，创建后记下 **客户端 ID** 和 **客户端密钥**。
+6. 回到 **受众** 页面，点击 **发布应用（PUBLISH APP）**。
+   - 不发布、保持"测试"状态也能用，但授权每 7 天会失效，需要重新授权。
+   - 发布后不需要提交 Google 审核（个人使用、少于 100 个用户可免审核），授权时会看到"Google 尚未验证此应用"，点 **高级 → 继续前往** 即可。
+   - 如果"发布应用"按钮是灰的：到 **品牌塑造（Branding）** 填写应用首页和隐私政策链接（可以用 GitHub Pages 页面），保存后再发布。
+
+> 本工具对 Google **只需要只读权限**（`drive.readonly`），不会修改你的 Google 文件。
+
+## 第 2 步：配置 rclone remote
+
+下面以 remote 名 `gd` 为例（脚本默认使用 `gd`，可用 `--remote` 改）。
+
+### 2.1 有浏览器的电脑
+
+```bash
+rclone config create gd drive \
+  client_id=<你的客户端ID> client_secret=<你的客户端密钥> \
+  scope=drive.readonly
+```
+
+命令会自动打开浏览器，登录 Google 账号并同意授权即可。
+
+### 2.2 没有浏览器的服务器
+
+在服务器上运行交互式配置：
+
+```bash
+rclone config
+```
+
+依次选择：`n` 新建 → 名字 `gd` → 类型 `drive` → 填 `client_id` 和 `client_secret` → scope 选 `drive.readonly` → 其他保持默认 → 问到 **Use web browser to automatically authenticate?** 时选 **`n`**。
+
+rclone 会给出一条 `rclone authorize "drive" "eyJ..."` 命令。到任意一台装了 rclone、有浏览器的电脑上执行这条命令，完成授权后把输出的 token 粘贴回服务器即可。
+
+### 2.3 团队盘（Shared Drive）
+
+源文件在团队盘里时，需要把 remote 绑定到该团队盘：
+
+```bash
+rclone backend drives gd:                   # 列出你能访问的团队盘及其 ID
+rclone config update gd team_drive=<团队盘ID>
+```
+
+也可以不改配置，在运行脚本时加 `--drive-id <团队盘ID>`。源文件在"我的云端硬盘"里则跳过这一步。
+
+### 2.4 已有 remote 改用自己的客户端
+
+如果之前已经用公共 client_id 建过 remote，不用重建，更新后重新授权即可：
+
+```bash
+rclone config update gd client_id=<你的客户端ID> client_secret=<你的客户端密钥>
+rclone config reconnect gd:
+```
+
+### 2.5 验证
+
+```bash
+rclone lsf gd: --max-depth 1
+rclone lsjson gd: --drive-root-folder-id <文件夹ID> --max-depth 1 --hash --hash-type sha1
+```
+
+第二条命令的输出中，文件应带有 `"Hashes":{"sha1":"..."}`。
+
+## 第 3 步：115 扫码登录
+
+```bash
+.venv/bin/python login115.py --app wechatmini
+```
+
+终端会显示二维码和二维码图片链接，用 115 App 扫码并确认。cookie 保存到 `~/.config/gdrive-115-rapid/cookies-115.txt`（权限 600）。
+
+**关于 `--app`（登录端）**：115 的每种登录端同一时间只保留一个会话。如果用你正在用的端扫码（比如你的手机 App、或者其他工具已经占用的端），原来的那个会被挤下线。请选一个**没有在用**的端：
+
+| `--app` | 显示为 |
+|---|---|
+| `wechatmini`（默认） | 115生活_微信小程序端 |
+| `alipaymini` | 115生活_支付宝小程序 |
+| `harmony` | 115_鸿蒙端 |
+| `os_linux` / `os_mac` / `os_windows` | 115生活 Linux / macOS / Windows 端 |
+| `tv` / `apple_tv` | 115生活 安卓电视端 / 苹果电视端 |
+
+完整列表见 `login115.py --help`。cookie 失效后，脚本会提示并停止，重新扫码即可。
+
+## 第 4 步：使用
+
+`--src` 支持以下写法：
+
+| 写法 | 示例 |
+|---|---|
+| 文件夹链接 | `https://drive.google.com/drive/u/1/folders/1AbC...` |
+| 文件夹 ID | `1AbC...`（也可写成 `id:1AbC...`） |
+| remote 内路径 | `Movies/2024`（容易被误判时写成 `path:Movies/2024`） |
+
+115 目标目录：
+
+- `--dst-cid`：115 目录 ID，默认 `0`（根目录）。目录 ID 可以从 115 网页版地址栏的 `cid=` 参数获取。
+- `--dst-path`：在 `dst-cid` 下的相对路径，例如 `备份/剧集`。路径不存在时 115 会自动创建，Google 中的子目录结构原样保留。
+
+### 4.1 扫描（一次性拉取清单）
+
+```bash
+.venv/bin/python gd115.py scan --src "https://drive.google.com/drive/folders/<文件夹ID>"
+```
+
+输出示例：
+
+```
+[scan] 37.2s files=1234 size=2048.00GiB new=1234 changed=0 no_sha1=3 missing_since_last=0 db=~/.local/state/gdrive-115-rapid/<文件夹ID>.db
+```
+
+- 可以重复执行：新增文件加入待处理；大小或 SHA1 有变化的文件重新处理；源中已删除的文件不再处理。
+- 过滤：`--include '*.mkv' --include '*.mp4'`、`--exclude '*.nfo'`、`--min-size 1M`（规则与 rclone 过滤规则相同）。
+- 目录特别大时可以试试 `--fast-list`。
+
+### 4.2 试跑
+
+```bash
+.venv/bin/python gd115.py run --src <文件夹ID> --dst-path "备份/剧集" --limit 20 -v
+```
+
+### 4.3 正式运行
+
+```bash
+.venv/bin/python gd115.py run --src <文件夹ID> --dst-path "备份/剧集"
+```
+
+- 运行中按 `Ctrl+C`：等在途请求结束后停止；连按两次强制退出。重新执行同一命令即可续跑。
+- 出错的文件重试：`--retry-errors`；之前不能秒传的文件再试一次：`--retry-not-instant`（115 上可能已有别人上传过）。
+- 每行输出末尾的 `t=a/b/c` 是耗时（秒）：第一次 115 请求 / Google 范围读取 / 第二次 115 请求。
+
+### 4.4 查看结果
+
+```bash
+.venv/bin/python gd115.py report --src <文件夹ID>
+```
+
+```
+status         count       GiB
+error              0      0.00
+no_hash            3      0.01
+not_instant       12     35.20
+ok              1219   2012.79
+CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
+```
+
+导出的 CSV（UTF-8 BOM，可以直接用 Excel 打开）：
+
+| 文件 | 内容 |
+|---|---|
+| `ok.csv` | 秒传成功的文件 |
+| `not_instant.csv` | 115 没有、需要真实上传的文件（**本工具不上传**，可用其他方式处理） |
+| `error.csv` | 出错的文件及原因 |
+| `no_hash.csv` | Google 没有提供 SHA1 的文件（Google 文档、表格、快捷方式等），无法秒传 |
+
+## 参数一览
+
+通用参数（`scan` / `run` / `report`）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--src` | 必填 | Google 源目录 |
+| `--remote` | `gd` | rclone remote 名 |
+| `--drive-id` | 空 | 团队盘 ID，覆盖 remote 中的 `team_drive` |
+| `--state-dir` | `~/.local/state/gdrive-115-rapid` | 状态库目录，也可用环境变量 `GD115_STATE_DIR` |
+| `--db` | 空 | 直接指定状态库文件 |
+
+`run` 参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--dst-cid` | `0` | 115 目标目录 ID |
+| `--dst-path` | 空 | 目标相对路径，自动创建 |
+| `--cookie` | `~/.config/gdrive-115-rapid/cookies-115.txt` | 115 cookie 文件，也可用环境变量 `GD115_COOKIE` |
+| `--rate` | `3` | 115 调用次数上限（次/秒），最大 5 |
+| `--workers` | `4` | 并发数 |
+| `--limit` | `0`（不限） | 本次最多处理多少个文件 |
+| `--retry-errors` | 关 | 重试之前出错的文件 |
+| `--retry-not-instant` | 关 | 重试之前不能秒传的文件 |
+| `--max-consec-errors` | `20` | 连续出错多少个就停止 |
+| `-v` | 关 | 成功的文件也逐条打印 |
+
+`scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
+
+## 限速与风控
+
+- 所有 115 请求（第一次提交、二次校验提交、重试）都计入 `--rate`，多线程共享同一个限额，任意 1 秒内不会超过设定值。
+- 遇到"频繁 / 稍后再试"一类的风控提示，全局暂停 60 秒后继续；连续出错达到 `--max-consec-errors` 就停止。
+- 速度主要受 Google 范围读取影响（每个大文件一次，通常 1–5 秒）。适当增加 `--workers` 可以提速，但 115 的调用上限不变。
+
+## 常见问题
+
+**扫描或读取很慢，rclone 日志里有 `403 rateLimitExceeded`**
+使用的是 rclone 公共 client_id，按第 1 步换成自己的。
+
+**`status=0 code=413 网络异常`**
+偶发，多见于并发较高时。用 `--retry-errors` 重跑通常就能成功，也可以降低 `--workers`。
+
+**提示 cookie 无效或登录失效**
+重新执行 `login115.py`。如果你在别处用同一个登录端登录过，这里的 cookie 会被挤掉，请换一个 `--app`。
+
+**同一个文件跑两次会不会在 115 生成重复文件？**
+状态库会跳过已成功的文件。但如果删掉状态库，或换一个 `--db` 重跑，115 可能生成同名文件。
+
+**`no_hash` 的文件怎么办？**
+这些是 Google 原生文档或快捷方式，没有固定的二进制内容，无法秒传，需要导出后另行上传。
+
+**状态库在哪？**
+默认在 `~/.local/state/gdrive-115-rapid/<源ID>.db`，可以用 `sqlite3` 直接查询。
+
+## 开发
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+单元测试只 mock 115 客户端和 Google 读取，测试的是真实的秒传流程、快照合并与限速逻辑。
+
+## 免责声明
+
+- 本工具使用的 115 接口为非官方接口，可能随时变化；频繁调用可能导致账号受限，请自行控制频率，风险自负。
+- 请只转存你有权处理的内容，并遵守 Google Drive 与 115 的服务条款。
+- cookie 等同于账号登录凭证，请勿泄露或提交到代码仓库。
+
+## 致谢
+
+- [p115client](https://github.com/ChenyangGao/p115client)：115 接口封装
+- [rclone](https://rclone.org/)：Google Drive 访问
+
+## License
+
+[MIT](LICENSE)
