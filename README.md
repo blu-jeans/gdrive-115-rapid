@@ -191,6 +191,18 @@ rclone lsjson gd: --drive-root-folder-id <文件夹ID> --max-depth 1 --hash --ha
 - 运行中按 `Ctrl+C`：等在途请求结束后停止；连按两次强制退出。重新执行同一命令即可续跑。
 - 出错的文件重试：`--retry-errors`；之前不能秒传的文件再试一次：`--retry-not-instant`（115 上可能已有别人上传过）。
 - 每行输出末尾的 `t=a/b/c` 是耗时（秒）：第一次 115 请求 / Google 范围读取 / 第二次 115 请求。
+- 字幕、nfo、海报等附属小文件默认直接跳过（不调用 115，状态记为 `skipped`），见 `--skip-ext` / `--skip-below`。
+- 每处理完一个文件，立即把完整秒传参数记入状态库的 `rapid_log` 表，并追加到状态库旁的 `<库名>.rapid.jsonl`：
+
+```json
+{"ts": "2026-11-30T21:40:12+0800", "src_path": "Show/S01/e01.mkv", "status": "ok", "msg": "t=0.4/1.2/0.3",
+ "pickcode": "abc123", "api": "https://uplb.115.com/4.0/initupload.php",
+ "upload_init": {"filename": "e01.mkv", "fileid": "<SHA1 大写>", "filesize": 123, "target": "U_1_<cid>",
+                 "path": "备份/剧集/Show/S01", "sign_key": "...", "sign_val": "..."},
+ "sign_check": "1000-1999", "first": {"status": 7, "statuscode": 701}, "resp": {"status": 2, "pickcode": "abc123"}}
+```
+
+  `upload_init` 是最终提交给 115 的业务参数（二次校验时含 `sign_key` / `sign_val`）；`userid`、`userkey`、签名等账号相关参数不记录。
 
 ### 4.4 查看结果
 
@@ -215,6 +227,19 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | `not_instant.csv` | 115 没有、需要真实上传的文件（**本工具不上传**，可用其他方式处理） |
 | `error.csv` | 出错的文件及原因 |
 | `no_hash.csv` | Google 没有提供 SHA1 的文件（Google 文档、表格、快捷方式等），无法秒传 |
+| `skipped.csv` | 按 `--skip-ext` / `--skip-below` 跳过的附属小文件 |
+
+### 4.5 在目录清单 HTML 上一键复制秒传参数
+
+如果有内嵌 `const NODES = [...]` 数据的目录清单 HTML（文件条目含 SHA1），可以生成一份带“秒”按钮的副本：
+
+```bash
+.venv/bin/python gd115.py html --in 清单.html --out 清单.rapid.html [--db a.db --db b.db] [--dst-cid <cid>]
+```
+
+- 不传 `--db` 时读取 `--state-dir` 下全部状态库；只读本地文件，不访问 115 或 Google。
+- 每个带 SHA1 的文件多一个“秒”按钮，点击复制完整秒传参数 JSON（接口地址、`upload_init` 参数、`sign_check`、115 返回结果）。按钮颜色：绿=已秒传，橙=不能秒传，红=出错，灰=未跑。
+- 记录按 `upload_init.path/filename` 与清单完整路径（含根目录名）对应，对不上时按 SHA1 + 大小对应。未跑的文件复制基础参数（文件名、SHA1、大小），传了 `--dst-cid` 时再补上 `target` 与 `path`。
 
 ## 参数一览
 
@@ -241,9 +266,12 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | `--retry-errors` | 关 | 重试之前出错的文件 |
 | `--retry-not-instant` | 关 | 重试之前不能秒传的文件 |
 | `--max-consec-errors` | `20` | 连续出错多少个就停止 |
+| `--skip-ext` | `nfo,srt,ass,ssa,sub,idx,sup,vtt,jpg,jpeg,png,webp` | 直接跳过的扩展名，传空串关闭 |
+| `--skip-below` | `1M` | 小于该大小的文件直接跳过，`0` 关闭 |
 | `-v` | 关 | 成功的文件也逐条打印 |
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
+`html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`。
 
 ## 限速与风控
 
