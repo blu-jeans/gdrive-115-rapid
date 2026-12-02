@@ -1,10 +1,14 @@
 # gdrive-115-rapid
 
-把 Google Drive（个人盘或团队盘）里的文件**只用秒传**转存到 115 网盘。
+> 基于 [ResidualBlood/gdrive-115-rapid](https://github.com/ResidualBlood/gdrive-115-rapid) 独立维护的增强版。
 
-- 能秒传的：直接在 115 落地，目录结构与 Google 保持一致。
-- 不能秒传的：**不上传任何数据**，立即跳过并记录到清单。
-- 全程不下载整个文件：SHA1 由 Google Drive 直接提供；115 要求二次校验时，只读取它指定的一小段字节（通常几十到几百 KB）。
+把 Google Drive（个人盘或团队盘）里的视频文件**只用秒传**转存到 115 网盘，并支持元数据小文件直传、小号自动清空间测 PB 级大库，以及目录清单 HTML 的 `115` 可秒标签与统计刷新。
+
+- **视频只走秒传**：能秒传的直接在 115 落地，目录结构与 Google 保持一致；不能秒传的**不上传任何数据**，立即跳过并记录到清单。
+- **元数据/小文件可选直传（`--upload-small`）**：对 `.nfo`、字幕（`.srt`/`.ass`/`.sup` 等）、海报（`.jpg`/`.png`）等附属小文件可直接下载并直传 115，不走秒传接口。
+- **小号测大库自动清空间（`--auto-clean-below`）**：低于空间阈值或遇到 `code=410` 时，自动删除白名单测试目录并清空回收站，支持 PB 级全库无人值守验证，并支持 `--skip-sha1-file` 跳过 115 已有存量。
+- **HTML 115 标签与统计更新（`html --update-tags`）**：一键将目录清单 HTML 中的可秒文件打上简洁 `115` 标签，刷新顶部总览/分库统计卡片，并可选保留每行一键复制完整秒传参数按钮。
+- **全程不下载大视频**：SHA1 由 Google Drive 直接提供；115 要求二次校验时，只读取它指定的一小段字节（通常几十到几百 KB）。
 
 ## 工作原理
 
@@ -38,7 +42,7 @@ Google Drive ──(rclone lsjson：路径/大小/SHA1，一次性拉取)──>
 ## 安装
 
 ```bash
-git clone https://github.com/ResidualBlood/gdrive-115-rapid.git
+git clone https://github.com/blu-jeans/gdrive-115-rapid.git
 cd gdrive-115-rapid
 python3 -m venv .venv            # 或 uv venv .venv
 .venv/bin/pip install -r requirements.txt
