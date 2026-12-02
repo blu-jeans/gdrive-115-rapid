@@ -192,6 +192,14 @@ rclone lsjson gd: --drive-root-folder-id <文件夹ID> --max-depth 1 --hash --ha
 - 出错的文件重试：`--retry-errors`；之前不能秒传的文件再试一次：`--retry-not-instant`（115 上可能已有别人上传过）。
 - 每行输出末尾的 `t=a/b/c` 是耗时（秒）：第一次 115 请求 / Google 范围读取 / 第二次 115 请求。
 - 字幕、nfo、海报等附属小文件默认直接跳过（不调用 115，状态记为 `skipped`），见 `--skip-ext` / `--skip-below`。
+- **元数据/小文件直传模式（`--upload-small`）**：加上 `--upload-small` 后，命中 `--skip-ext`（如 `nfo,srt,ass,jpg,png`）或小于 `--skip-below` 且不超过 `--upload-small-max`（默认 `20M`）的小文件不再跳过，也不走秒传接口，而是通过本地 `rclone serve http` 拉取后直接调用 115 直传接口（`upload_file_sample`）上传到对应子目录，状态记为 `uploaded`（即使 Google 未提供 SHA1 的小元数据文件也能直接上传）。
+- **小号自动清空间 & 清回收站（`--auto-clean-below`）**：用小空间账号批量测试 PB 级大库是否可秒传时，可开启：
+  ```bash
+  .venv/bin/python gd115.py run --src <文件夹ID> --dst-path "测试库/剧集" \
+    --auto-clean-below 2T --clean-root "测试库" --recycle-pass 123456 --clean-every 500
+  ```
+  每处理 `--clean-every` 个文件检查一次剩余空间，低于阈值或运行中遇到 `code=410 剩余空间不足` 时，自动暂停派发、仅删除 `--clean-root` 白名单内的测试顶层目录（绝不触碰白名单外的个人文件）并自动清空回收站（支持无密及多个候选密码），待空间释放后自动重试并无缝续跑。
+- **跳过 115 已有文件（`--skip-sha1-file`）**：传入已有 115 SHA1 清单（`.json` / `.json.gz` / 每行一个 SHA1 的 `.txt`），命中即标为 `in_115` 跳过，避免重复验证。
 - 每处理完一个文件，立即把完整秒传参数记入状态库的 `rapid_log` 表，并追加到状态库旁的 `<库名>.rapid.jsonl`：
 
 ```json
@@ -224,22 +232,29 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | 文件 | 内容 |
 |---|---|
 | `ok.csv` | 秒传成功的文件 |
-| `not_instant.csv` | 115 没有、需要真实上传的文件（**本工具不上传**，可用其他方式处理） |
+| `uploaded.csv` | 通过 `--upload-small` 直接上传成功的元数据/小文件 |
+| `in_115.csv` | 命中 `--skip-sha1-file` 已知存在于 115 而跳过的文件 |
+| `not_instant.csv` | 115 没有、需要真实上传的文件（**默认不上传**，可用其他方式处理） |
 | `error.csv` | 出错的文件及原因 |
 | `no_hash.csv` | Google 没有提供 SHA1 的文件（Google 文档、表格、快捷方式等），无法秒传 |
 | `skipped.csv` | 按 `--skip-ext` / `--skip-below` 跳过的附属小文件 |
 
-### 4.5 在目录清单 HTML 上一键复制秒传参数
+### 4.5 在目录清单 HTML 上更新 115 标签 / 统计与一键复制秒传参数
 
-如果有内嵌 `const NODES = [...]` 数据的目录清单 HTML（文件条目含 SHA1），可以生成一份带“秒”按钮的副本：
+如果有内嵌 `const NODES = [...]` 数据的目录清单 HTML（文件条目含 SHA1），可以一键更新 115 可秒标签、刷新顶部整体统计，并可选加上每行的“秒”按钮：
 
 ```bash
+# 仅加“秒”复制按钮（默认行为）
 .venv/bin/python gd115.py html --in 清单.html --out 清单.rapid.html [--db a.db --db b.db] [--dst-cid <cid>]
+
+# 更新 115 可秒标签（将 GD+115 改为简洁的 115 标签）并重算整体统计卡片
+.venv/bin/python gd115.py html --in 清单.html --out 清单.115.html \
+  --update-tags [--extra-115-sha1 cd2_sha1.json.gz] [--no-rapid-btn]
 ```
 
 - 不传 `--db` 时读取 `--state-dir` 下全部状态库；只读本地文件，不访问 115 或 Google。
-- 每个带 SHA1 的文件多一个“秒”按钮，点击复制完整秒传参数 JSON（接口地址、`upload_init` 参数、`sign_check`、115 返回结果）。按钮颜色：绿=已秒传，橙=不能秒传，红=出错，灰=未跑。
-- 记录按 `upload_init.path/filename` 与清单完整路径（含根目录名）对应，对不上时按 SHA1 + 大小对应。未跑的文件复制基础参数（文件名、SHA1、大小），传了 `--dst-cid` 时再补上 `target` 与 `path`。
+- 开启 `--update-tags` 后，会汇总状态库内所有 `ok` / `in_115` / `uploaded` 以及 `--extra-115-sha1` 里的 SHA1，把所有可秒文件打上简洁的 `115` 标签（目录为 `115 全可秒` / `115 x/y (z%)`），同步刷新 `META` 总览卡片、分库卡片与快捷筛选计数（`115 可秒` / `仅 GD (不可秒)`），且自动解除卡片副标题单行截断。
+- 默认同时保留每个带 SHA1 文件的“秒”按钮，点击复制完整秒传参数 JSON（绿=已秒传，橙=不能秒传，红=出错，灰=未跑）；如只需要更新标签与统计可加 `--no-rapid-btn`。
 
 ## 参数一览
 
@@ -266,12 +281,19 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | `--retry-errors` | 关 | 重试之前出错的文件 |
 | `--retry-not-instant` | 关 | 重试之前不能秒传的文件 |
 | `--max-consec-errors` | `20` | 连续出错多少个就停止 |
-| `--skip-ext` | `nfo,srt,ass,ssa,sub,idx,sup,vtt,jpg,jpeg,png,webp` | 直接跳过的扩展名，传空串关闭 |
-| `--skip-below` | `1M` | 小于该大小的文件直接跳过，`0` 关闭 |
+| `--skip-ext` | `nfo,srt,ass,ssa,sub,idx,sup,vtt,jpg,jpeg,png,webp` | 跳过或直传的扩展名，传空串关闭 |
+| `--skip-below` | `1M` | 小于该大小的文件跳过或直传，`0` 关闭 |
+| `--upload-small` | 关 | 对命中 `--skip-ext` 或小于 `--skip-below` 的元数据/小文件直接下载上传（不走秒传） |
+| `--upload-small-max` | `20M` | `--upload-small` 单文件体积上限，防止大文件误走直传 |
+| `--skip-sha1-file` | 空 | 115 已有 SHA1 清单（`.json`/`.json.gz`/`.txt`，可重复），命中标 `in_115` 跳过 |
+| `--auto-clean-below` | `0`（关） | 剩余空间低于该阈值（如 `2T`）或遇 `410` 时自动删白名单测试目录并清回收站 |
+| `--clean-root` | `--dst-path` 首段 | 允许自动删除的 115 顶层目录白名单（可重复） |
+| `--clean-every` | `500` | 每处理多少个文件检查一次 115 剩余空间 |
+| `--recycle-pass` | 空 | 回收站密码（可重复，也可用 `GD115_RECYCLE_PASS` 逗号分隔） |
 | `-v` | 关 | 成功的文件也逐条打印 |
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
-`html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`。
+`html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`、`--update-tags`、`--extra-115-sha1`（可重复）、`--no-rapid-btn`。
 
 ## 限速与风控
 

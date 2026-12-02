@@ -15,13 +15,22 @@ import gd115  # noqa: E402
 
 
 class FakeClient:
-    def __init__(self, responses):
-        self.responses = list(responses)
+    def __init__(self, responses=None, sample_responses=None):
+        self.responses = list(responses or [])
+        self.sample_responses = list(sample_responses or [])
         self.payloads = []
+        self.sample_calls = []
 
     def upload_init(self, payload):
         self.payloads.append(payload)
         r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def upload_file_sample(self, file, pid=0, filename="", dirname=""):
+        self.sample_calls.append({"data": file, "pid": pid, "filename": filename, "dirname": dirname})
+        r = self.sample_responses.pop(0)
         if isinstance(r, Exception):
             raise r
         return r
@@ -31,11 +40,18 @@ class FakeReader:
     def __init__(self, data: bytes):
         self.data = data
         self.calls = []
+        self.all_calls = []
 
     def read(self, path, rng):
         self.calls.append((path, rng))
         a, b = map(int, rng.split("-"))
         return self.data[a:b + 1]
+
+    def read_all(self, path, max_bytes=0):
+        self.all_calls.append((path, max_bytes))
+        if max_bytes > 0 and len(self.data) > max_bytes:
+            raise IOError("too large")
+        return self.data
 
 
 def fast_limiter():
@@ -351,6 +367,174 @@ class HtmlTest(unittest.TestCase):
             gd115.render_rapid_html("<script>\nconst NODES = [];\n</script>", {}, [], None)
 
 
+class UploadSmallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.con = gd115.open_db(argparse.Namespace(src="path:x", db="", state_dir=self.tmp.name))
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+
+    def test_upload_small_direct_success(self):
+        data = b"<movie><title>Test</title></movie>"
+        c = FakeClient(sample_responses=[{"state": True, "data": {"pickcode": "pc_nfo"}}])
+        r = FakeReader(data)
+        st, msg, pc, info = gd115.upload_small_one(
+            c, fast_limiter(), gd115.Pause(), r, "Movie/movie.nfo", len(data), None, 7, "dst", max_bytes=1024 * 1024
+        )
+        self.assertEqual((st, pc), ("uploaded", "pc_nfo"))
+        self.assertIn("direct_upload", msg)
+        self.assertEqual(info["mode"], "direct_upload")
+        self.assertEqual(info["api"], gd115.UPLOAD_SAMPLE_API)
+        self.assertEqual(c.payloads, [])  # 不走 initupload 秒传接口
+        self.assertEqual(c.sample_calls, [{"data": data, "pid": 7, "filename": "movie.nfo", "dirname": "dst/Movie"}])
+
+    def test_upload_small_size_limit_guard(self):
+        c = FakeClient(sample_responses=[])
+        st, msg, pc, _ = gd115.upload_small_one(
+            c, fast_limiter(), gd115.Pause(), FakeReader(b"x" * 100), "M/a.srt", 100, None, 0, "", max_bytes=50
+        )
+        self.assertEqual(st, "error")
+        self.assertIsNone(pc)
+        self.assertIn("上限", msg)
+        self.assertEqual(c.sample_calls, [])
+
+    def test_apply_skips_recovers_skipped_and_no_hash_when_upload_small_enabled(self):
+        big = 50 * 1024 ** 2
+        items = [
+            SnapshotTest.item("M/movie.mkv", big, "aa"),
+            SnapshotTest.item("M/movie.nfo", 2_000, "bb"),
+            SnapshotTest.item("M/poster.jpg", 80_000, None),  # 无 SHA1 的小海报
+            SnapshotTest.item("M/huge.ass", 30 * 1024 ** 2, "cc"),  # 超过 20M 直传上限
+        ]
+        gd115.apply_scan(self.con, items, "src", 1)
+        exts = set(gd115.DEFAULT_SKIP_EXT.split(","))
+        # 默认关闭直传：nfo 和 huge.ass 被标为 skipped，poster 保持 no_hash
+        self.assertEqual(gd115.apply_skips(self.con, exts, 1024 ** 2, upload_small=False), 2)
+        # 开启直传（上限 20M）：nfo 与无 SHA1 的 poster 恢复为待处理，超过上限的 huge.ass 仍为 skipped
+        self.assertEqual(gd115.apply_skips(self.con, exts, 1024 ** 2, upload_small=True, upload_small_max=20 * 1024 ** 2), 1)
+        todo = [r[0] for r in gd115.select_todo(self.con, False, False, 0, allow_no_hash=True)]
+        self.assertEqual(todo, ["M/movie.mkv", "M/movie.nfo", "M/poster.jpg"])
+
+
+class SpaceCleanerTest(unittest.TestCase):
+    class FakeSpaceClient:
+        def __init__(self, remain_seq, dirs, rb_pass=0, good_pwd=None):
+            self.remain_seq = list(remain_seq)
+            self.dirs = dirs
+            self.rb_pass = rb_pass
+            self.good_pwd = good_pwd
+            self.rb_count = 1
+            self.deleted_cids = []
+            self.clean_pwds = []
+
+        def fs_index_info(self):
+            rem = self.remain_seq[0] if len(self.remain_seq) == 1 else self.remain_seq.pop(0)
+            return {"data": {"space_info": {"all_remain": {"size": rem}, "all_total": {"size": 30 * 1024 ** 4}}}}
+
+        def fs_files(self, payload):
+            return {"data": self.dirs}
+
+        def fs_delete(self, cids):
+            self.deleted_cids.extend(cids)
+            return {"state": True}
+
+        def recyclebin_list(self, payload):
+            return {"count": self.rb_count, "rb_pass": self.rb_pass}
+
+        def recyclebin_clean(self, payload=None):
+            pwd = (payload or {}).get("password")
+            self.clean_pwds.append(pwd)
+            if self.good_pwd is None or pwd == self.good_pwd:
+                self.rb_count = 0
+                return {"state": True}
+            return {"state": False, "error": "wrong password"}
+
+    def test_whitelist_only_and_password_fallback(self):
+        tib = 1024 ** 4
+        cli = self.FakeSpaceClient(
+            remain_seq=[1 * tib, 25 * tib],
+            dirs=[
+                {"cid": 101, "n": "test_dir"},
+                {"cid": 102, "n": "personal_keep"},
+                {"cid": 103, "fid": 999, "n": "test_dir"},  # 同名文件不删
+            ],
+            rb_pass=1,
+            good_pwd="172711",
+        )
+        cleaner = gd115.SpaceCleaner(lambda: cli, 0, {"test_dir"}, 2 * tib, ["869307", "172711"], sleep=lambda _: None)
+        rem = cleaner.ensure_space("low space")
+        self.assertEqual(cli.deleted_cids, [101])
+        self.assertEqual(cli.clean_pwds, ["869307", "172711"])
+        self.assertEqual(rem, 25 * tib)
+
+    def test_empty_whitelist_rejected(self):
+        cleaner = gd115.SpaceCleaner(lambda: None, 0, set(), 2 * 1024 ** 4, sleep=lambda _: None)
+        with self.assertRaises(gd115.FatalError):
+            cleaner.clean("test")
+
+    def test_skip_existing_sha1_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "exist.json")
+            p.write_text(json.dumps({"matched_shas": ["aaaa"]}), encoding="utf-8")
+            shas = gd115.load_sha1_set(p)
+            self.assertEqual(shas, {"AAAA"})
+            con = gd115.open_db(argparse.Namespace(src="path:x", db="", state_dir=d))
+            try:
+                gd115.apply_scan(con, [SnapshotTest.item("a.mkv", 10, "aaaa"), SnapshotTest.item("b.mkv", 20, "bbbb")], "s", 1)
+                self.assertEqual(gd115.apply_existing_sha1_skips(con, shas), 1)
+                self.assertEqual([r[0] for r in gd115.select_todo(con, False, False, 0)], ["b.mkv"])
+            finally:
+                con.close()
+
+
+class HtmlTagsAndStatsTest(unittest.TestCase):
+    RICH_HTML = """<html><head><style>.card-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-bar { height: 4px; }</style></head><body><script>
+const META = {"rootIdx":0,"has115Cmp":true,"totalFiles":3,"in115Files":1,"onlyGdFiles":2,"in115Bytes":10,"in115SizeStr":"10 B","specs":{"in_115":1,"only_gd":2},"cards":[{"idx":0,"meta":"GD+115 1 (33.3%) · 仅GD 2 · 115已备 10 B"},{"idx":1,"meta":"2 文件 · 115已备 50.0% (10 B)"}],"sources":[{"idx":1,"in115Files":1,"onlyGdFiles":1,"in115Bytes":10,"in115SizeStr":"10 B"}]};
+const NODES = [[-1,"Root",40,3,2,0,[1,2],[],1],[0,"Mv",30,2,0,0,[],[["a.mkv",10,0,"aa11",1],["b.mkv",20,0,"bb22"]],1],[0,"Tv",10,1,0,0,[],[["c.mkv",10,0,"cc33"]],0]];
+const lbl1 = '<span class="b b-in115">GD+115</span>';
+const lbl2 = '<span class="b b-in115">GD+115 全备</span>';
+const defs = [['in115', 'GD+115 双盘', 1], ['onlygd', '仅 GD 独有', 2]];
+function actButtonsHtml(relPath, sha1, stopProp) {
+  const sp = stopProp ? 'event.stopPropagation();' : '';
+  const pBtn = 'P'; const sBtn = 'S';
+  return pBtn + sBtn;
+}
+</script></body></html>"""
+
+    def test_update_tags_and_stats(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, "v14.html")
+            src.write_text(self.RICH_HTML, encoding="utf-8")
+            con = gd115.open_db(argparse.Namespace(src="path:x", db=str(Path(d, "s.db")), state_dir=d))
+            gd115.apply_scan(con, [SnapshotTest.item("Mv/b.mkv", 20, "bb22")], "s", 1)
+            con.execute("UPDATE files SET status='ok' WHERE path='Mv/b.mkv'")
+            con.close()
+            extra = Path(d, "cd2.txt")
+            extra.write_text("aa11\n", encoding="utf-8")
+
+            rc = gd115.main(["html", "--in", str(src), "--out", str(Path(d, "v15.html")),
+                             "--state-dir", d, "--update-tags", "--extra-115-sha1", str(extra), "--no-rapid-btn"])
+            self.assertEqual(rc, 0)
+            out = Path(d, "v15.html").read_text(encoding="utf-8")
+            self.assertIn(">115<", out)
+            self.assertIn(">115 全可秒<", out)
+            self.assertNotIn("GD+115", out)
+            self.assertIn("'115 可秒'", out)
+            self.assertIn("'仅 GD (不可秒)'", out)
+            meta, _ = gd115.html_grab(out, "META")
+            nodes, _ = gd115.html_grab(out, "NODES")
+            self.assertEqual((meta["in115Files"], meta["onlyGdFiles"], meta["in115Bytes"]), (2, 1, 30))
+            self.assertEqual(meta["specs"], {"in_115": 2, "only_gd": 1})
+            self.assertEqual(nodes[0][8], 2)
+            self.assertEqual(nodes[1][8], 2)
+            self.assertEqual(nodes[1][7][1][4], 1)  # b.mkv 被标为 115 可秒
+            self.assertEqual(len(nodes[2][7][0]), 4)  # c.mkv 保持仅GD
+            self.assertIn("115可秒 66.7%", meta["cards"][0]["meta"])
+
+
 class CliTest(unittest.TestCase):
     def test_rate_cap(self):
         with self.assertRaises(SystemExit):
@@ -359,6 +543,14 @@ class CliTest(unittest.TestCase):
     def test_bad_skip_below(self):
         with self.assertRaises(SystemExit):
             gd115.main(["run", "--src", "x", "--skip-below", "huge"])
+
+    def test_bad_auto_clean_below(self):
+        with self.assertRaises(SystemExit):
+            gd115.main(["run", "--src", "x", "--auto-clean-below", "bad"])
+
+    def test_bad_upload_small_max(self):
+        with self.assertRaises(SystemExit):
+            gd115.main(["run", "--src", "x", "--upload-small-max", "bad"])
 
 
 if __name__ == "__main__":

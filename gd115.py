@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""gdrive-115-rapid: Google Drive -> 115 只走秒传，不能秒传的不上传，记录后跳过。
+"""gdrive-115-rapid: Google Drive -> 115 视频只走秒传（不能秒传的跳过），小文件/元数据支持直传。
 
 子命令:
   scan    一次性拉取 Google 源目录全量清单（路径/大小/SHA1），写入本地 SQLite 快照
   run     按快照逐个向 115 发起秒传；二次校验只按范围读取 Google 上的少量字节；
-          字幕/nfo/海报等小文件直接跳过；每完成一个即记录完整秒传参数（SQLite + JSONL）
-  report  打印统计，并导出 ok / not_instant / error / no_hash / skipped 五个 CSV
-  html    给目录清单 HTML 的每个文件加“一键复制完整秒传参数”按钮
+          字幕/nfo/海报等元数据小文件默认跳过，传 --upload-small 可直接下载上传（不走秒传）；
+          支持 --auto-clean-below 自动清理白名单测试目录与回收站（小号测大库）及 --skip-sha1-file 跳过已有；
+          每完成一个即记录完整秒传/上传参数（SQLite + JSONL）
+  report  打印统计，并导出 ok / uploaded / in_115 / not_instant / error / no_hash / skipped CSV
+  html    给目录清单 HTML 更新 115 可秒标签与整体统计（--update-tags），并可选加“一键复制秒传参数”按钮
 
 示例:
   gd115.py scan   --src "https://drive.google.com/drive/folders/<ID>"
-  gd115.py run    --src "<ID>" --dst-path "备份/剧集" --limit 20
+  gd115.py run    --src "<ID>" --dst-path "备份/剧集" --upload-small --limit 20
+  gd115.py run    --src "<ID>" --dst-path "测试/剧集" --auto-clean-below 2T --recycle-pass 123456
   gd115.py report --src "<ID>"
-  gd115.py html   --in 清单.html --out 清单.rapid.html
+  gd115.py html   --in 清单.html --out 清单.rapid.html --update-tags
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
 import os
 import re
@@ -38,7 +42,7 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 APP = "gdrive-115-rapid"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -46,6 +50,8 @@ XDG_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state
 DEFAULT_COOKIE = Path(os.environ.get("GD115_COOKIE") or XDG_CONFIG / APP / "cookies-115.txt")
 DEFAULT_STATE_DIR = Path(os.environ.get("GD115_STATE_DIR") or XDG_STATE / APP)
 MAX_RATE = 5.0
+DEFAULT_SOCKET_TIMEOUT = 30.0
+DEFAULT_UPLOAD_SMALL_MAX = "20M"
 
 
 def log(msg: str) -> None:
@@ -282,6 +288,23 @@ class RangeReader:
                 time.sleep(2 * (attempt + 1))
         raise IOError(f"读取 {rng} 失败: {last}")
 
+    def read_all(self, path: str, max_bytes: int = 0) -> bytes:
+        """整文件读取（供元数据/字幕/海报等小文件直接上传使用，复用本地 rclone serve http）。"""
+        url = f"http://127.0.0.1:{self.port}/" + urllib.parse.quote(path)
+        req = urllib.request.Request(url)
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    data = r.read(max_bytes + 1) if max_bytes > 0 else r.read()
+                if max_bytes > 0 and len(data) > max_bytes:
+                    raise IOError(f"文件超过小文件直传上限 {max_bytes} 字节")
+                return data
+            except Exception as e:  # noqa: BLE001
+                last = e
+                time.sleep(2 * (attempt + 1))
+        raise IOError(f"读取完整文件失败: {last}")
+
     def close(self) -> None:
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -317,7 +340,8 @@ def load_client(cookie_file: Path):
 
 
 UPLOAD_INIT_API = "https://uplb.115.com/4.0/initupload.php"
-RESP_KEYS = ("status", "statuscode", "statusmsg", "pickcode", "errno", "error", "message")
+UPLOAD_SAMPLE_API = "p115client:upload_file_sample"
+RESP_KEYS = ("status", "statuscode", "statusmsg", "pickcode", "errno", "error", "message", "state")
 
 
 def build_payload(path: str, size: int, sha1: str, pid: int, dst_path: str) -> dict:
@@ -330,6 +354,59 @@ def build_payload(path: str, size: int, sha1: str, pid: int, dst_path: str) -> d
 def resp_brief(resp: dict) -> dict:
     """115 返回只保留状态类字段（status=1 时的 OSS 回调等信息不记录）。"""
     return {k: resp[k] for k in RESP_KEYS if resp.get(k) not in (None, "")}
+
+
+def upload_small_one(client, limiter: RateLimiter, pause: Pause, reader,
+                     path: str, size: int, sha1: str | None, pid: int, dst_path: str,
+                     max_bytes: int = 0) -> tuple[str, str, str | None, dict]:
+    """对元数据/字幕/海报等小文件直接下载并上传到 115（不走秒传 initupload 流程）。
+
+    通过本地 rclone serve http 读取完整内容后，调用 p115client.upload_file_sample 直传，
+    自动按 dirname 创建目录；返回 status="uploaded"（出错返回 "error"）。
+    """
+    if max_bytes > 0 and size > max_bytes:
+        return "error", f"超过小文件直传上限 ({size} > {max_bytes})", None, {
+            "mode": "direct_upload",
+            "api": UPLOAD_SAMPLE_API,
+            "upload_init": build_payload(path, size, sha1 or "", pid, dst_path),
+        }
+    rel_dir, _, name = path.rpartition("/")
+    dirname = "/".join(p for p in (dst_path.strip("/"), rel_dir) if p)
+    payload = build_payload(path, size, sha1 or "", pid, dst_path)
+    info: dict = {"mode": "direct_upload", "api": UPLOAD_SAMPLE_API, "upload_init": payload}
+
+    t0 = time.monotonic()
+    data = reader.read_all(path, max_bytes=max_bytes)
+    t1 = time.monotonic()
+
+    resp: dict = {}
+    for attempt in range(3):
+        pause.wait()
+        limiter.wait()
+        try:
+            resp = client.upload_file_sample(data, pid=pid, filename=name, dirname=dirname)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
+    t2 = time.monotonic()
+    timing = f"t={t1 - t0:.1f}/{t2 - t1:.1f}"
+
+    info["resp"] = resp_brief(resp) if isinstance(resp, dict) else {"raw": str(resp)[:200]}
+    data_obj = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
+    pickcode = (resp.get("pickcode") if isinstance(resp, dict) else None) or data_obj.get("pickcode") or data_obj.get("pick_code")
+    ok_state = bool(isinstance(resp, dict) and (resp.get("state") is True or resp.get("status") in (1, 2, True)))
+    text = str((resp.get("error") or resp.get("message") or resp.get("statusmsg") or "") if isinstance(resp, dict) else resp)
+    if ok_state:
+        return "uploaded", f"direct_upload {timing}", pickcode, info
+    detail = f"state={resp.get('state') if isinstance(resp, dict) else None} code={resp.get('errno') or resp.get('statuscode') if isinstance(resp, dict) else None} {text} {timing}".strip()
+    if RISK_PAT.search(text):
+        pause.hit(60)
+        return "error", f"risk: {detail}", None, info
+    if LOGIN_PAT.search(text):
+        raise FatalError(f"115 登录失效：{detail}")
+    return "error", detail, None, info
 
 
 def rapid_one(client, limiter: RateLimiter, pause: Pause, reader,
@@ -394,8 +471,10 @@ class RapidLog:
 
     def write(self, path: str, status: str, msg: str, pickcode: str | None, info: dict | None) -> None:
         now = time.time()
+        extra = dict(info or {})
+        api_url = extra.pop("api", UPLOAD_INIT_API)
         rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "src_path": path,
-               "status": status, "msg": msg, "pickcode": pickcode, "api": UPLOAD_INIT_API, **(info or {})}
+               "status": status, "msg": msg, "pickcode": pickcode, "api": api_url, **extra}
         line = json.dumps(rec, ensure_ascii=False)
         self.con.execute("INSERT INTO rapid_log(ts,path,status,info) VALUES(?,?,?,?)", (now, path, status, line))
         self.fh.write(line + "\n")
@@ -404,7 +483,151 @@ class RapidLog:
     def close(self) -> None:
         self.fh.close()
 
-# ---------------------------------------------------------------- 小文件跳过
+# ---------------------------------------------------------------- 115 空间自动清理 / 已有 SHA1 跳过
+
+SPACE_FULL_PAT = re.compile(r"code=410|剩余空间不足|空间不足", re.I)
+
+
+def is_space_full_error(msg: str) -> bool:
+    return bool(SPACE_FULL_PAT.search(msg or ""))
+
+
+def load_sha1_set(path: Path) -> set[str]:
+    """加载已有 115 SHA1 集合：支持 .json / .json.gz（list 或含 matched_shas/in_115_shas/rapid_ok_shas 的 dict）及每行一个 SHA1 的文本。"""
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as f:
+        head = f.read(1)
+        f.seek(0)
+        if head in ("{", "["):
+            raw = json.load(f)
+            out: set[str] = set()
+            if isinstance(raw, list):
+                out.update(str(s).strip().upper() for s in raw if s)
+            elif isinstance(raw, dict):
+                for key in ("matched_shas", "in_115_shas", "rapid_ok_shas"):
+                    vals = raw.get(key)
+                    if isinstance(vals, list):
+                        out.update(str(s).strip().upper() for s in vals if s)
+                if isinstance(raw.get("matched"), dict):
+                    out.update(str(k).strip().upper() for k in raw["matched"].keys() if k)
+            return out
+        return {line.strip().split()[0].upper() for line in f if line.strip() and not line.lstrip().startswith("#")}
+
+
+def apply_existing_sha1_skips(con: DB, sha1_set: set[str]) -> int:
+    """将待处理文件中已存在于 115 的 SHA1 标记为 in_115（跳过不再调用 115）。"""
+    if not sha1_set:
+        return 0
+    scan = int(meta_get(con, "last_scan") or 0)
+    rows = con.execute("SELECT path,sha1 FROM files WHERE status IS NULL AND sha1 IS NOT NULL AND seen_scan=?",
+                       (scan,)).fetchall()
+    marked = 0
+    now = time.time()
+    con.execute("BEGIN")
+    for path, h in rows:
+        if h and h.upper() in sha1_set:
+            con.execute("UPDATE files SET status='in_115',msg='already_in_115',updated=? WHERE path=?", (now, path))
+            marked += 1
+    con.execute("COMMIT")
+    return marked
+
+
+class SpaceCleaner:
+    """小号测大库自动空间保护：低于阈值或触发 code=410 时，仅删除白名单测试根目录并自动清空回收站。"""
+
+    def __init__(self, client_factory, dst_cid: int, whitelist: set[str], min_remain_bytes: int,
+                 recycle_passwords: list[str] | None = None, sleep=time.sleep):
+        self.client_factory = client_factory
+        self.dst_cid = dst_cid
+        self.whitelist = {w.strip("/") for w in whitelist if w and w.strip("/")}
+        self.min_remain_bytes = min_remain_bytes
+        self.recycle_passwords = [p for p in (recycle_passwords or []) if p]
+        self.sleep = sleep
+        self.lock = threading.Lock()
+
+    def remain_bytes(self, client=None) -> tuple[int, int]:
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                cli = client if (client is not None and attempt == 0) else self.client_factory()
+                sp = (cli.fs_index_info() or {}).get("data", {}).get("space_info", {})
+                rem = int((sp.get("all_remain") or {}).get("size") or 0)
+                tot = int((sp.get("all_total") or {}).get("size") or 0)
+                return rem, tot
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                self.sleep(3)
+        raise RuntimeError(f"查询 115 剩余空间失败: {last_err}") from last_err
+
+    def clean(self, reason: str, client=None, wait_reclaim: bool = True) -> int:
+        if not self.whitelist:
+            raise FatalError("启用了 --auto-clean-below 但未指定白名单目录（--clean-root 或非空 --dst-path），为保护网盘文件拒绝自动清理")
+        with self.lock:
+            cli = client or self.client_factory()
+            rem_before, _ = self.remain_bytes(cli)
+            log(f"[space] 触发自动清空间（{reason}）| 清理前剩余 {rem_before / 1024**4:.2f} TiB | 白名单={sorted(self.whitelist)}")
+
+            listing = cli.fs_files({"cid": self.dst_cid, "limit": 200}) or {}
+            del_ids: list = []
+            del_names: list[str] = []
+            for it in listing.get("data") or []:
+                # 只删除目录（不含 fid 字段）且名称严格在白名单内
+                if "fid" not in it and it.get("n") in self.whitelist:
+                    del_ids.append(it["cid"])
+                    del_names.append(it["n"])
+            if del_ids:
+                resp = cli.fs_delete(del_ids) or {}
+                log(f"[space] 删除白名单测试目录 {del_names} -> state={resp.get('state')} err={resp.get('error', '')}")
+                if wait_reclaim:
+                    self.sleep(15)
+            else:
+                log("[space] 未发现白名单测试目录，继续检查回收站…")
+
+            # 清空回收站（先查 rb_pass；免密直接清，有密按候选密码依次尝试）
+            for attempt in range(1, 10):
+                rb = cli.recyclebin_list({"limit": 2}) or {}
+                cnt = int(rb.get("count") or 0)
+                if cnt == 0:
+                    log("[space] 回收站已空")
+                    break
+                rb_pass = int(rb.get("rb_pass") or 0)
+                candidates: list[str | None] = ([None] + self.recycle_passwords) if rb_pass == 0 else (self.recycle_passwords + [None])
+                cleaned = False
+                for pwd in candidates:
+                    try:
+                        res = cli.recyclebin_clean({"password": pwd}) if pwd else cli.recyclebin_clean()
+                        if (res or {}).get("state"):
+                            log(f"[space] 回收站清空成功 (attempt={attempt}, cnt={cnt})")
+                            cleaned = True
+                            break
+                    except Exception as e:  # noqa: BLE001
+                        log(f"[space] recyclebin_clean 异常: {e}")
+                if cleaned:
+                    break
+                if wait_reclaim:
+                    self.sleep(15)
+
+            if wait_reclaim:
+                for _ in range(10):
+                    self.sleep(10)
+                    rem_now, _ = self.remain_bytes(self.client_factory())
+                    if rem_now > rem_before + 512 * 1024**3 or rem_now >= self.min_remain_bytes:
+                        log(f"[space] 空间清理完成 | 当前剩余 {rem_now / 1024**4:.2f} TiB (+{(rem_now - rem_before) / 1024**4:.2f} TiB)")
+                        return rem_now
+            rem_now, _ = self.remain_bytes(cli)
+            log(f"[space] 空间清理结束 | 当前剩余 {rem_now / 1024**4:.2f} TiB")
+            return rem_now
+
+    def ensure_space(self, reason: str = "定期检查") -> int:
+        if self.min_remain_bytes <= 0:
+            return -1
+        rem, _ = self.remain_bytes(self.client_factory())
+        if rem < self.min_remain_bytes:
+            return self.clean(f"{reason}: {rem / 1024**4:.2f} TiB < {self.min_remain_bytes / 1024**4:.2f} TiB")
+        return rem
+
+
+# ---------------------------------------------------------------- 小文件跳过 / 直传
 
 DEFAULT_SKIP_EXT = "nfo,srt,ass,ssa,sub,idx,sup,vtt,jpg,jpeg,png,webp"
 
@@ -426,16 +649,30 @@ def skip_reason(path: str, size: int, exts: set[str], below: int) -> str | None:
     return None
 
 
-def apply_skips(con: DB, exts: set[str], below: int) -> int:
-    """待处理文件中命中跳过规则的标为 skipped（不调用 115）；规则放宽后，原 skipped 的恢复为待处理。"""
+def is_small_upload_candidate(path: str, size: int, exts: set[str], below: int, max_bytes: int) -> bool:
+    """判断文件是否应走“直接下载上传”模式（命中元数据扩展名或小于阈值，且不超过直传上限）。"""
+    if max_bytes > 0 and size > max_bytes:
+        return False
+    return skip_reason(path, size, exts, below) is not None
+
+
+def apply_skips(con: DB, exts: set[str], below: int, upload_small: bool = False, upload_small_max: int = 0) -> int:
+    """待处理文件中命中跳过规则的标为 skipped（不调用 115）；规则放宽或开启 --upload-small 时恢复为待处理。"""
     scan = int(meta_get(con, "last_scan") or 0)
-    rows = con.execute("SELECT path,size,status FROM files WHERE (status IS NULL OR status='skipped') "
-                       "AND sha1 IS NOT NULL AND seen_scan=?", (scan,)).fetchall()
+    rows = con.execute("SELECT path,size,sha1,status FROM files WHERE (status IS NULL OR status='skipped' OR status='no_hash') "
+                       "AND seen_scan=?", (scan,)).fetchall()
     skipped = 0
     con.execute("BEGIN")
-    for path, size, st in rows:
+    for path, size, h, st in rows:
+        if st == "no_hash":
+            # 无 SHA1 的小元数据文件在 --upload-small 下可直接上传，否则保持 no_hash
+            if upload_small and is_small_upload_candidate(path, size, exts, below, upload_small_max):
+                con.execute("UPDATE files SET status=NULL,msg=NULL WHERE path=?", (path,))
+            continue
+        if h is None:
+            continue
         why = skip_reason(path, size, exts, below)
-        if why:
+        if why and not (upload_small and (upload_small_max <= 0 or size <= upload_small_max)):
             skipped += 1
             if st is None:
                 con.execute("UPDATE files SET status='skipped',msg=?,updated=? WHERE path=?", (why, time.time(), path))
@@ -445,14 +682,16 @@ def apply_skips(con: DB, exts: set[str], below: int) -> int:
     return skipped
 
 
-def select_todo(con: DB, retry_errors: bool, retry_not_instant: bool, limit: int) -> list[tuple]:
-    """只选最近一次 scan 仍存在、带 SHA1 的待处理文件。"""
+def select_todo(con: DB, retry_errors: bool, retry_not_instant: bool, limit: int,
+                allow_no_hash: bool = False) -> list[tuple]:
+    """只选最近一次 scan 仍存在的待处理文件；默认需带 SHA1，开启小文件直传时允许无 SHA1 的元数据文件。"""
     conds = ["status IS NULL"]
     if retry_errors:
         conds.append("status='error'")
     if retry_not_instant:
         conds.append("status='not_instant'")
-    sql = (f"SELECT path,size,sha1 FROM files WHERE ({' OR '.join(conds)}) AND sha1 IS NOT NULL "
+    hash_cond = "" if allow_no_hash else "AND sha1 IS NOT NULL "
+    sql = (f"SELECT path,size,sha1 FROM files WHERE ({' OR '.join(conds)}) {hash_cond}"
            f"AND seen_scan=? ORDER BY path")
     params: list = [int(meta_get(con, "last_scan") or 0)]
     if limit:
@@ -462,25 +701,58 @@ def select_todo(con: DB, retry_errors: bool, retry_not_instant: bool, limit: int
 
 
 def cmd_run(args) -> int:
+    socket.setdefaulttimeout(DEFAULT_SOCKET_TIMEOUT)
     con = open_db(args)
     if not meta_get(con, "last_scan"):
         log(f"[run] 快照为空，先执行 scan（db={con.db_path}）")
         return 1
+
+    # 1. 可选跳过 115 已有 SHA1
+    for sf in getattr(args, "skip_sha1_file", []) or []:
+        shas = load_sha1_set(Path(sf))
+        n_in115 = apply_existing_sha1_skips(con, shas)
+        log(f"[run] 加载 115 已有 SHA1 ({sf}): {len(shas):,} 条，跳过已存在文件 {n_in115:,} 个")
+
     exts = {e.strip().lower().lstrip(".") for e in args.skip_ext.split(",") if e.strip()}
-    n_skip = apply_skips(con, exts, parse_size(args.skip_below))
+    below = parse_size(args.skip_below)
+    upload_small = bool(getattr(args, "upload_small", False))
+    upload_small_max = parse_size(getattr(args, "upload_small_max", DEFAULT_UPLOAD_SMALL_MAX))
+    n_skip = apply_skips(con, exts, below, upload_small=upload_small, upload_small_max=upload_small_max)
     if n_skip:
         log(f"[run] 跳过小文件/附属文件 {n_skip} 个（--skip-ext / --skip-below，不调用 115）")
-    todo = select_todo(con, args.retry_errors, args.retry_not_instant, args.limit)
+    if upload_small:
+        log(f"[run] 已开启元数据/小文件直传模式（命中 --skip-ext 或 <{args.skip_below} 且 <={args.upload_small_max} 不走秒传，直接上传）")
+
+    todo = select_todo(con, args.retry_errors, args.retry_not_instant, args.limit, allow_no_hash=upload_small)
     log(f"[run] 待处理 {len(todo)} 个 -> 115 cid={args.dst_cid} path='{args.dst_path}' "
         f"rate={args.rate}/s workers={args.workers}")
     if not todo:
         return 0
 
+    cookie_path = Path(args.cookie)
     try:
-        client = load_client(Path(args.cookie))
+        client = load_client(cookie_path)
     except FatalError as e:
         log(f"[run] {e}")
         return 1
+
+    # 2. 可选自动清空间保护（小号测大库）
+    min_remain = parse_size(getattr(args, "auto_clean_below", "0") or "0")
+    clean_every = max(1, int(getattr(args, "clean_every", 500) or 500))
+    cleaner: SpaceCleaner | None = None
+    if min_remain > 0:
+        wl = set(getattr(args, "clean_root", []) or [])
+        if not wl and args.dst_path.strip("/"):
+            wl.add(args.dst_path.strip("/").split("/")[0])
+        env_pwds = [p.strip() for p in os.environ.get("GD115_RECYCLE_PASS", "").split(",") if p.strip()]
+        pwds = list(getattr(args, "recycle_pass", []) or []) + env_pwds
+        cleaner = SpaceCleaner(lambda: load_client(cookie_path), args.dst_cid, wl, min_remain, pwds)
+        try:
+            cleaner.ensure_space("启动前检查")
+        except FatalError as e:
+            log(f"[run] {e}")
+            return 1
+
     limiter, pause = RateLimiter(args.rate), Pause()
     reader = RangeReader(args)
     stop = threading.Event()
@@ -500,38 +772,68 @@ def cmd_run(args) -> int:
         if stop.is_set():
             return row[0], None, "", None, None
         path, size, h = row
+        use_direct = upload_small and is_small_upload_candidate(path, size, exts, below, upload_small_max)
         try:
-            st, msg, pc, info = rapid_one(client, limiter, pause, reader, path, size, h, args.dst_cid, args.dst_path)
+            if use_direct:
+                st, msg, pc, info = upload_small_one(client, limiter, pause, reader, path, size, h,
+                                                     args.dst_cid, args.dst_path, max_bytes=upload_small_max)
+            else:
+                if not h:
+                    return path, "no_hash", "无 SHA1，无法秒传", None, None
+                st, msg, pc, info = rapid_one(client, limiter, pause, reader, path, size, h, args.dst_cid, args.dst_path)
         except FatalError as e:
             fatal.append(str(e))
             stop.set()
             return path, None, "", None, None
         except Exception as e:  # noqa: BLE001
             st, msg, pc = "error", f"{type(e).__name__}: {e}"[:500], None
-            info = {"upload_init": build_payload(path, size, h, args.dst_cid, args.dst_path)}
+            info = {"upload_init": build_payload(path, size, h or "", args.dst_cid, args.dst_path)}
         return path, st, msg, pc, info
 
     done = 0
     rlog = RapidLog(con)
     try:
-        with ThreadPoolExecutor(args.workers) as ex:
-            for fut in as_completed([ex.submit(work, r) for r in todo]):
-                path, st, msg, pc, info = fut.result()
-                if st is None:
-                    continue
-                done += 1
-                con.execute("UPDATE files SET status=?,msg=?,pickcode=?,tries=tries+1,updated=? WHERE path=?",
-                            (st, msg, pc, time.time(), path))
-                rlog.write(path, st, msg, pc, info)
-                counts[st] = counts.get(st, 0) + 1
-                consec_err = consec_err + 1 if st == "error" else 0
-                if st != "ok" or args.verbose:
-                    log(f"[{st}] {path} {msg}")
-                if done % 20 == 0:
-                    log(f"[run] {done}/{len(todo)} {counts} {done / max(time.time() - t0, 1e-6):.2f} 个/s")
-                if consec_err >= args.max_consec_errors and not stop.is_set():
-                    log(f"[run] 连续 {consec_err} 个错误，停止")
-                    stop.set()
+        # 分批提交，便于在批次间隙安全执行空间清理（避免清理期间并发写入冲突）
+        batch_size = clean_every if cleaner else len(todo)
+        pos = 0
+        retry_410_queue: list[tuple] = []
+        while pos < len(todo) and not stop.is_set():
+            if cleaner:
+                cleaner.ensure_space("分片前检查")
+            batch = todo[pos:pos + batch_size]
+            pos += len(batch)
+            hit_410_rows: list[tuple] = []
+            row_by_path = {r[0]: r for r in batch}
+            with ThreadPoolExecutor(args.workers) as ex:
+                for fut in as_completed([ex.submit(work, r) for r in batch]):
+                    path, st, msg, pc, info = fut.result()
+                    if st is None:
+                        continue
+                    if st == "error" and cleaner and is_space_full_error(msg):
+                        hit_410_rows.append(row_by_path[path])
+                        continue
+                    done += 1
+                    con.execute("UPDATE files SET status=?,msg=?,pickcode=?,tries=tries+1,updated=? WHERE path=?",
+                                (st, msg, pc, time.time(), path))
+                    if info is not None:
+                        rlog.write(path, st, msg, pc, info)
+                    counts[st] = counts.get(st, 0) + 1
+                    consec_err = consec_err + 1 if st == "error" else 0
+                    if st not in ("ok", "uploaded") or args.verbose:
+                        log(f"[{st}] {path} {msg}")
+                    if done % 20 == 0:
+                        log(f"[run] {done}/{len(todo)} {counts} {done / max(time.time() - t0, 1e-6):.2f} 个/s")
+                    if consec_err >= args.max_consec_errors and not stop.is_set():
+                        log(f"[run] 连续 {consec_err} 个错误，停止")
+                        stop.set()
+            if hit_410_rows and cleaner and not stop.is_set():
+                log(f"[space] 本批有 {len(hit_410_rows)} 个文件触发空间不足(410)，立即清理并重试…")
+                cleaner.clean(f"触发 code=410 ({len(hit_410_rows)} 个文件)")
+                client = load_client(cookie_path)
+                # 将 410 文件插回队头重试（最多重试一轮，防止死循环）
+                fresh_retry = [r for r in hit_410_rows if r[0] not in {x[0] for x in retry_410_queue}]
+                retry_410_queue.extend(fresh_retry)
+                todo = todo[:pos] + fresh_retry + todo[pos:]
     finally:
         reader.close()
         rlog.close()
@@ -554,7 +856,7 @@ def cmd_report(args) -> int:
     for st, n, s in con.execute("SELECT COALESCE(status,'pending'),COUNT(*),COALESCE(SUM(size),0) "
                                 "FROM files GROUP BY 1 ORDER BY 1"):
         log(f"{st:<12}{n:>8}{s / 1024**3:>10.2f}")
-    for st in ("ok", "not_instant", "error", "no_hash", "skipped"):
+    for st in ("ok", "uploaded", "in_115", "not_instant", "error", "no_hash", "skipped"):
         with (out_dir / f"{st}.csv").open("w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["path", "size", "sha1", "msg", "pickcode", "updated"])
@@ -641,6 +943,17 @@ thead th.col-act{width:110px}
 """
 
 
+def html_grab_span(text: str, name: str) -> tuple[object, int, int]:
+    """解析 `const <name> = <JSON>`，返回 (obj, val_start, val_end)。"""
+    key = f"const {name} = "
+    i = text.find(key)
+    if i < 0:
+        raise ValueError(f"HTML 中找不到 `{key}`")
+    val_start = i + len(key)
+    obj, val_end = json.JSONDecoder().raw_decode(text, val_start)
+    return obj, val_start, val_end
+
+
 def html_grab(text: str, name: str):
     key = f"const {name} = "
     i = text.find(key)
@@ -648,6 +961,145 @@ def html_grab(text: str, name: str):
         raise ValueError(f"HTML 中找不到 `{key}`")
     obj, _ = json.JSONDecoder().raw_decode(text, i + len(key))
     return obj, i
+
+
+def _human_size(n: float) -> str:
+    n = float(n or 0)
+    for u in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if n < 1024.0 or u == "PiB":
+            return f"{int(n)} {u}" if u == "B" else f"{n:.2f} {u}"
+        n /= 1024.0
+    return f"{n:.2f} PiB"
+
+
+def collect_115_instant_shas(db_paths: list[Path], extra_files: list[Path] | None = None) -> set[str]:
+    """从状态库（ok / in_115 / uploaded）与可选外部 115 SHA1 清单汇总全部 115 可秒传 SHA1 集合。"""
+    shas: set[str] = set()
+    for p in db_paths:
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name='files'").fetchone():
+                continue
+            for (h,) in con.execute(
+                "SELECT sha1 FROM files WHERE status IN ('ok','in_115','uploaded') AND sha1 IS NOT NULL"
+            ):
+                if h:
+                    shas.add(str(h).upper())
+        finally:
+            con.close()
+    for ef in extra_files or []:
+        shas.update(load_sha1_set(ef))
+    return shas
+
+
+def apply_html_115_tags(text: str, instant_shas: set[str]) -> tuple[str, dict]:
+    """按全量 115 可秒 SHA1 集合刷新 HTML 内的 NODES/META 统计，并将 GD+115 标签升级为简洁的 115 标签。"""
+    meta, _, _ = html_grab_span(text, "META")
+    nodes, _, _ = html_grab_span(text, "NODES")
+    if not isinstance(meta, dict) or not isinstance(nodes, list) or not nodes:
+        raise ValueError("HTML 中的 META / NODES 结构不符")
+
+    # 1. 更新每个文件的 item[4]（1=115可秒），自底向上汇总每个目录的 n[8]（115可秒数）和字节数
+    sub_115_cnt = [0] * len(nodes)
+    sub_115_bytes = [0] * len(nodes)
+    for i in range(len(nodes) - 1, -1, -1):
+        n = nodes[i]
+        c_cnt = 0
+        c_bytes = 0
+        for f in n[7] or []:
+            sha = str(f[3]).upper() if len(f) >= 4 and f[3] else ""
+            if sha and sha in instant_shas:
+                if len(f) == 4:
+                    f.append(1)
+                elif len(f) > 4:
+                    f[4] = 1
+                c_cnt += 1
+                c_bytes += int(f[1] or 0)
+            elif len(f) > 4:
+                del f[4:]
+        for ci in n[6] or []:
+            c_cnt += sub_115_cnt[ci]
+            c_bytes += sub_115_bytes[ci]
+        sub_115_cnt[i] = c_cnt
+        sub_115_bytes[i] = c_bytes
+        if len(n) <= 8:
+            while len(n) < 8:
+                n.append(0)
+            n.append(c_cnt)
+        else:
+            n[8] = c_cnt
+
+    tot_files = int(nodes[0][3])
+    in115_files = sub_115_cnt[0]
+    only_gd_files = max(0, tot_files - in115_files)
+    in115_bytes = sub_115_bytes[0]
+    all_pct = round(in115_files * 100.0 / max(1, tot_files), 1)
+
+    # 2. 更新 META 整体统计、卡片与源目录分项
+    meta["has115Cmp"] = True
+    meta["in115Files"] = in115_files
+    meta["onlyGdFiles"] = only_gd_files
+    meta["in115Bytes"] = in115_bytes
+    meta["in115SizeStr"] = _human_size(in115_bytes)
+    if isinstance(meta.get("specs"), dict):
+        meta["specs"]["in_115"] = in115_files
+        meta["specs"]["only_gd"] = only_gd_files
+
+    for card in meta.get("cards") or []:
+        idx = int(card.get("idx", 0))
+        if not (0 <= idx < len(nodes)):
+            continue
+        cf = int(nodes[idx][3])
+        c115 = sub_115_cnt[idx]
+        cb = sub_115_bytes[idx]
+        cp = round(c115 * 100.0 / max(1, cf), 1)
+        if idx == 0:
+            card["meta"] = f"115可秒 {cp}% ({_human_size(cb)}) · 仅GD {max(0, cf - c115):,}"
+        else:
+            card["meta"] = f"{cf:,} 文件 · 115可秒 {cp}% ({_human_size(cb)})"
+
+    for src in meta.get("sources") or []:
+        idx = int(src.get("idx", -1))
+        if 0 <= idx < len(nodes):
+            sf = int(nodes[idx][3])
+            s115 = sub_115_cnt[idx]
+            sb = sub_115_bytes[idx]
+            src["in115Files"] = s115
+            src["onlyGdFiles"] = max(0, sf - s115)
+            src["in115Bytes"] = sb
+            src["in115SizeStr"] = _human_size(sb)
+
+    # 3. 精确替换 const META 与 const NODES（按位置倒序替换避免偏移错位）
+    _, m_s, m_e = html_grab_span(text, "META")
+    _, n_s, n_e = html_grab_span(text, "NODES")
+    meta_blob = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    nodes_blob = json.dumps(nodes, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    spans = sorted([(m_s, m_e, meta_blob), (n_s, n_e, nodes_blob)], reverse=True)
+    for s, e, blob in spans:
+        text = text[:s] + blob + text[e:]
+
+    # 4. 标签文案升级：GD+115 -> 115，防止卡片统计被省略号截断
+    replacements = [
+        (">GD+115 全备<", ">115 全可秒<"),
+        (">GD+115<", ">115<"),
+        ("'GD+115 双盘'", "'115 可秒'"),
+        ("'仅 GD 独有'", "'仅 GD (不可秒)'"),
+        ("115已备 ", "115可秒 "),
+        ("115 已备 ", "115 可秒 "),
+        ("white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.card-bar",
+         "line-height: 1.35; word-break: break-word; }\n.card-bar"),
+    ]
+    for old, new in replacements:
+        text = text.replace(old, new)
+
+    stats = {
+        "total_files": tot_files,
+        "in115_files": in115_files,
+        "only_gd_files": only_gd_files,
+        "in115_pct": all_pct,
+        "in115_size": _human_size(in115_bytes),
+    }
+    return text, stats
 
 
 def load_rapid_records(db_paths: list[Path]) -> list[dict]:
@@ -743,17 +1195,34 @@ def cmd_html(args) -> int:
     src = Path(args.input)
     out = Path(args.out) if args.out else src.with_name(src.stem + ".rapid.html")
     dbs = [Path(p) for p in args.db] or sorted(Path(args.state_dir).glob("*.db"))
+    extra_sha1 = [Path(p) for p in (getattr(args, "extra_115_sha1", None) or [])]
+    update_tags = bool(getattr(args, "update_tags", False))
+    no_rapid_btn = bool(getattr(args, "no_rapid_btn", False))
     text = src.read_text(encoding="utf-8")
     try:
-        nodes, _ = html_grab(text, "NODES")
-        R, targets, stats = build_rapid_map(nodes, load_rapid_records(dbs))
-        html = render_rapid_html(text, R, targets, args.dst_cid)
+        tag_stats = None
+        if update_tags:
+            instant_shas = collect_115_instant_shas(dbs, extra_sha1)
+            text, tag_stats = apply_html_115_tags(text, instant_shas)
+        if not no_rapid_btn:
+            nodes, _ = html_grab(text, "NODES")
+            R, targets, stats = build_rapid_map(nodes, load_rapid_records(dbs))
+            html = render_rapid_html(text, R, targets, args.dst_cid)
+        else:
+            html = text
+            stats = None
     except ValueError as e:
         log(f"[html] {e}")
         return 1
     out.write_text(html, encoding="utf-8")
-    log(f"[html] 状态库 {len(dbs)} 个，记录 {stats['records']}（按路径 {stats['by_path']}，按 SHA1 {stats['by_sha1']}，"
-        f"未对应 {stats['unmatched']}），带记录文件 {stats['files_with_record']} -> {out}")
+    if tag_stats:
+        log(f"[html] 115标签与统计已更新：115可秒 {tag_stats['in115_files']:,}/{tag_stats['total_files']:,} "
+            f"({tag_stats['in115_pct']}%, {tag_stats['in115_size']}) · 仅GD {tag_stats['only_gd_files']:,}")
+    if stats:
+        log(f"[html] 状态库 {len(dbs)} 个，记录 {stats['records']}（按路径 {stats['by_path']}，按 SHA1 {stats['by_sha1']}，"
+            f"未对应 {stats['unmatched']}），带记录文件 {stats['files_with_record']} -> {out}")
+    else:
+        log(f"[html] 已输出 -> {out}")
     return 0
 
 # ---------------------------------------------------------------- main
@@ -781,7 +1250,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fast-list", action="store_true", help="给 rclone 加 --fast-list（大目录可能更快）")
     p.set_defaults(func=cmd_scan)
 
-    p = sub.add_parser("run", help="执行秒传")
+    p = sub.add_parser("run", help="执行秒传（可选小文件/元数据直传与小号自动清空间）")
     common(p)
     p.add_argument("--dst-cid", type=int, default=0, help="115 目标目录 ID（默认 0 = 根目录）")
     p.add_argument("--dst-path", default="", help="dst-cid 下的相对路径，不存在会自动创建")
@@ -794,8 +1263,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--retry-not-instant", action="store_true", help="重试之前不能秒传的文件")
     p.add_argument("--max-consec-errors", type=int, default=20, help="连续出错多少个就停止（默认 20）")
     p.add_argument("--skip-ext", default=DEFAULT_SKIP_EXT,
-                   help=f"直接跳过的扩展名，逗号分隔（默认 {DEFAULT_SKIP_EXT}；传空串关闭）")
-    p.add_argument("--skip-below", default="1M", help="小于该大小的文件直接跳过（默认 1M；0 关闭）")
+                   help=f"跳过或直传的附属/元数据扩展名，逗号分隔（默认 {DEFAULT_SKIP_EXT}；传空串关闭）")
+    p.add_argument("--skip-below", default="1M", help="小于该大小的文件跳过或直传（默认 1M；0 关闭）")
+    p.add_argument("--upload-small", action="store_true",
+                   help="对命中 --skip-ext 或小于 --skip-below 的元数据/小文件直接下载并上传到 115（不走秒传）")
+    p.add_argument("--upload-small-max", default=DEFAULT_UPLOAD_SMALL_MAX,
+                   help=f"--upload-small 单文件大小上限（默认 {DEFAULT_UPLOAD_SMALL_MAX}，防止大文件误走直传）")
+    p.add_argument("--skip-sha1-file", action="append", default=[],
+                   help="115 已有 SHA1 清单（.json/.json.gz/.txt），命中直接标为 in_115 跳过，可重复")
+    p.add_argument("--auto-clean-below", default="0",
+                   help="小号测大库自动清空间阈值，如 2T / 5T（默认 0 关闭）；低于该值或遇 410 自动删白名单测试目录并清回收站")
+    p.add_argument("--clean-root", action="append", default=[],
+                   help="允许自动清理的 115 测试顶层目录白名单（可重复；未传时默认取 --dst-path 首段，绝不删白名单外目录）")
+    p.add_argument("--clean-every", type=int, default=500,
+                   help="启用 --auto-clean-below 时每处理多少个文件检查一次剩余空间（默认 500）")
+    p.add_argument("--recycle-pass", action="append", default=[],
+                   help="115 回收站密码，可重复提供多个备用密码（也可用环境变量 GD115_RECYCLE_PASS 逗号分隔）")
     p.add_argument("-v", "--verbose", action="store_true", help="成功的文件也逐条打印")
     p.set_defaults(func=cmd_run)
 
@@ -804,13 +1287,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="", help="CSV 输出目录（默认与状态库同名的目录）")
     p.set_defaults(func=cmd_report)
 
-    p = sub.add_parser("html", help="给目录清单 HTML 加“一键复制完整秒传参数”按钮")
+    p = sub.add_parser("html", help="给目录清单 HTML 更新 115 标签/整体统计，或加“一键复制秒传参数”按钮")
     p.add_argument("--in", dest="input", required=True, help="输入 HTML（内嵌 const NODES 的目录清单）")
     p.add_argument("--out", default="", help="输出 HTML（默认 <输入名>.rapid.html）")
     p.add_argument("--db", action="append", default=[], help="状态库，可重复；默认 --state-dir 下全部 *.db")
     p.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help=f"状态目录（默认 {DEFAULT_STATE_DIR}）")
     p.add_argument("--dst-cid", type=int, default=None,
                    help="未跑文件复制时补上的 115 目标目录 ID（path 取清单中的目录路径）")
+    p.add_argument("--update-tags", action="store_true",
+                   help="根据状态库（ok/in_115/uploaded）及 --extra-115-sha1 更新 HTML 的 115 可秒标签与整体统计卡片")
+    p.add_argument("--extra-115-sha1", action="append", default=[],
+                   help="配合 --update-tags 合并额外的 115 存量 SHA1 清单（.json/.json.gz/.txt），可重复")
+    p.add_argument("--no-rapid-btn", action="store_true",
+                   help="仅更新标签与统计，不注入每行的“秒”复制按钮")
     p.set_defaults(func=cmd_html)
     return ap
 
@@ -823,10 +1312,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--rate 必须在 (0, {MAX_RATE:g}] 之间")
         if args.workers < 1:
             ap.error("--workers 至少为 1")
-        try:
-            parse_size(args.skip_below)
-        except ValueError as e:
-            ap.error(f"--skip-below：{e}")
+        for opt in ("skip_below", "upload_small_max", "auto_clean_below"):
+            try:
+                parse_size(getattr(args, opt))
+            except ValueError as e:
+                ap.error(f"--{opt.replace('_', '-')}：{e}")
     if args.cmd in ("scan", "run") and not shutil.which("rclone"):
         ap.error("找不到 rclone，请先安装并加入 PATH")
     return args.func(args)
