@@ -13,7 +13,7 @@
 示例:
   gd115.py scan   --src "https://drive.google.com/drive/folders/<ID>"
   gd115.py run    --src "<ID>" --dst-path "备份/剧集" --upload-small --limit 20
-  gd115.py run    --src "<ID>" --dst-path "测试/剧集" --auto-clean-below 2T --recycle-pass 123456
+  gd115.py run    --src "<ID>" --dst-path "测试/剧集" --auto-clean-below 2T --clean-root "测试"
   gd115.py report --src "<ID>"
   gd115.py html   --in 清单.html --out 清单.rapid.html --update-tags
 """
@@ -532,25 +532,61 @@ def apply_existing_sha1_skips(con: DB, sha1_set: set[str]) -> int:
     return marked
 
 
-class SpaceCleaner:
-    """小号测大库自动空间保护：低于阈值或触发 code=410 时，仅删除白名单测试根目录并自动清空回收站。"""
+PASS_ERR_PAT = re.compile(r"密码|密钥|password", re.I)
 
-    def __init__(self, client_factory, dst_cid: int, whitelist: set[str], min_remain_bytes: int,
-                 recycle_passwords: list[str] | None = None, sleep=time.sleep):
+
+def _rb_items(rb: dict) -> list[dict]:
+    data = (rb or {}).get("data")
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        return [x for x in data.values() if isinstance(x, dict)]
+    return []
+
+
+def load_recycle_password(pass_file: str | None) -> str:
+    """从单密码文件或环境变量 GD115_RECYCLE_PASS 读取唯一回收站密码（避免多密码试探及命令行泄露）。"""
+    if pass_file:
+        p = Path(pass_file)
+        if not p.exists():
+            raise FatalError(f"找不到回收站密码文件：{p}")
+        return p.read_text(encoding="utf-8").strip()
+    return os.environ.get("GD115_RECYCLE_PASS", "").strip()
+
+
+class SpaceCleaner:
+    """小号测大库自动空间保护：
+    - 所有 115 调用均经过全局 RateLimiter 与 Pause 限速；
+    - 仅删除显式 --clean-root 白名单内的测试目录（绝不从 --dst-path 隐式推导）；
+    - 回收站仅按本次删除的目录名+父目录+删除时间匹配 tid 精准永久删除，绝不清空整个回收站；
+    - 回收站安全密码只接受单个密码，密码错误立即停止，不做多密码轮询试探。
+    """
+
+    def __init__(self, client_factory, limiter: RateLimiter, pause: Pause, dst_cid: int,
+                 whitelist: set[str], min_remain_bytes: int,
+                 recycle_password: str = "", sleep=time.sleep, clock=time.time):
         self.client_factory = client_factory
+        self.limiter = limiter
+        self.pause = pause
         self.dst_cid = dst_cid
         self.whitelist = {w.strip("/") for w in whitelist if w and w.strip("/")}
         self.min_remain_bytes = min_remain_bytes
-        self.recycle_passwords = [p for p in (recycle_passwords or []) if p]
+        self.recycle_password = (recycle_password or "").strip()
         self.sleep = sleep
+        self.clock = clock
         self.lock = threading.Lock()
+
+    def _call(self, fn, *args, **kwargs):
+        self.pause.wait()
+        self.limiter.wait()
+        return fn(*args, **kwargs)
 
     def remain_bytes(self, client=None) -> tuple[int, int]:
         last_err: Exception | None = None
         for attempt in range(3):
             try:
                 cli = client if (client is not None and attempt == 0) else self.client_factory()
-                sp = (cli.fs_index_info() or {}).get("data", {}).get("space_info", {})
+                sp = (self._call(cli.fs_index_info) or {}).get("data", {}).get("space_info", {})
                 rem = int((sp.get("all_remain") or {}).get("size") or 0)
                 tot = int((sp.get("all_total") or {}).get("size") or 0)
                 return rem, tot
@@ -559,51 +595,74 @@ class SpaceCleaner:
                 self.sleep(3)
         raise RuntimeError(f"查询 115 剩余空间失败: {last_err}") from last_err
 
+    def _select_rb_tids(self, rb: dict, target_names: set[str], since_ts: int) -> list[str]:
+        tids: list[str] = []
+        for it in _rb_items(rb):
+            name = it.get("file_name") or it.get("n") or ""
+            if name not in target_names:
+                continue
+            item_cid = it.get("cid")
+            if item_cid is not None and str(item_cid) != "" and str(item_cid) != str(self.dst_cid):
+                continue
+            dtime = it.get("dtime")
+            if dtime is not None and str(dtime).isdigit() and int(dtime) < since_ts:
+                continue
+            tid = it.get("id") or it.get("tid")
+            if tid is not None and str(tid):
+                tids.append(str(tid))
+        return tids
+
     def clean(self, reason: str, client=None, wait_reclaim: bool = True) -> int:
         if not self.whitelist:
-            raise FatalError("启用了 --auto-clean-below 但未指定白名单目录（--clean-root 或非空 --dst-path），为保护网盘文件拒绝自动清理")
+            raise FatalError("启用了 --auto-clean-below 但未显式指定 --clean-root 白名单目录，拒绝自动清理")
         with self.lock:
             cli = client or self.client_factory()
             rem_before, _ = self.remain_bytes(cli)
             log(f"[space] 触发自动清空间（{reason}）| 清理前剩余 {rem_before / 1024**4:.2f} TiB | 白名单={sorted(self.whitelist)}")
 
-            listing = cli.fs_files({"cid": self.dst_cid, "limit": 200}) or {}
+            del_since = int(self.clock()) - 30
+            listing = self._call(cli.fs_files, {"cid": self.dst_cid, "limit": 200}) or {}
             del_ids: list = []
-            del_names: list[str] = []
+            del_names: set[str] = set()
             for it in listing.get("data") or []:
-                # 只删除目录（不含 fid 字段）且名称严格在白名单内
+                # 只删除目录（不含 fid 字段）且名称严格在显式白名单内
                 if "fid" not in it and it.get("n") in self.whitelist:
                     del_ids.append(it["cid"])
-                    del_names.append(it["n"])
+                    del_names.add(it["n"])
             if del_ids:
-                resp = cli.fs_delete(del_ids) or {}
-                log(f"[space] 删除白名单测试目录 {del_names} -> state={resp.get('state')} err={resp.get('error', '')}")
+                resp = self._call(cli.fs_delete, del_ids) or {}
+                log(f"[space] 删除白名单测试目录 {sorted(del_names)} -> state={resp.get('state')} err={resp.get('error', '')}")
                 if wait_reclaim:
                     self.sleep(15)
             else:
-                log("[space] 未发现白名单测试目录，继续检查回收站…")
+                log("[space] 未发现白名单测试目录，跳过回收站清理")
+                return rem_before
 
-            # 清空回收站（先查 rb_pass；免密直接清，有密按候选密码依次尝试）
+            # 仅精准永久删除本次刚删掉的白名单目录（按 tid 传参，绝不清空整个回收站）
             for attempt in range(1, 10):
-                rb = cli.recyclebin_list({"limit": 2}) or {}
-                cnt = int(rb.get("count") or 0)
-                if cnt == 0:
-                    log("[space] 回收站已空")
+                rb = self._call(cli.recyclebin_list, {"limit": 200, "o": "dtime", "asc": 0}) or {}
+                tids = self._select_rb_tids(rb, del_names, del_since)
+                if not tids:
+                    if attempt == 1:
+                        log("[space] 回收站中暂未出现目标目录条目，稍后重试检查…")
+                        if wait_reclaim:
+                            self.sleep(10)
+                            continue
                     break
                 rb_pass = int(rb.get("rb_pass") or 0)
-                candidates: list[str | None] = ([None] + self.recycle_passwords) if rb_pass == 0 else (self.recycle_passwords + [None])
-                cleaned = False
-                for pwd in candidates:
-                    try:
-                        res = cli.recyclebin_clean({"password": pwd}) if pwd else cli.recyclebin_clean()
-                        if (res or {}).get("state"):
-                            log(f"[space] 回收站清空成功 (attempt={attempt}, cnt={cnt})")
-                            cleaned = True
-                            break
-                    except Exception as e:  # noqa: BLE001
-                        log(f"[space] recyclebin_clean 异常: {e}")
-                if cleaned:
+                payload: dict = {"tid": ",".join(tids)}
+                if rb_pass != 0:
+                    if not self.recycle_password:
+                        raise FatalError("115 回收站已开启安全密码，请通过 --recycle-pass-file 或 GD115_RECYCLE_PASS 提供密码")
+                    payload["password"] = self.recycle_password
+                res = self._call(cli.recyclebin_clean, payload) or {}
+                err_txt = str(res.get("error") or res.get("message") or "")
+                if res.get("state"):
+                    log(f"[space] 已精准永久删除本次测试目录 (tids={tids})")
                     break
+                if PASS_ERR_PAT.search(err_txt):
+                    raise FatalError(f"115 回收站安全密码错误，已立即停止（不重试）：{err_txt}")
+                log(f"[space] recyclebin_clean(tid) 未就绪 (attempt={attempt}): err={err_txt}")
                 if wait_reclaim:
                     self.sleep(15)
 
@@ -736,24 +795,25 @@ def cmd_run(args) -> int:
         log(f"[run] {e}")
         return 1
 
-    # 2. 可选自动清空间保护（小号测大库）
+    limiter, pause = RateLimiter(args.rate), Pause()
+
+    # 2. 可选自动清空间保护（小号测大库，所有调用走全局 limiter/pause，强制显式白名单）
     min_remain = parse_size(getattr(args, "auto_clean_below", "0") or "0")
     clean_every = max(1, int(getattr(args, "clean_every", 500) or 500))
     cleaner: SpaceCleaner | None = None
     if min_remain > 0:
-        wl = set(getattr(args, "clean_root", []) or [])
-        if not wl and args.dst_path.strip("/"):
-            wl.add(args.dst_path.strip("/").split("/")[0])
-        env_pwds = [p.strip() for p in os.environ.get("GD115_RECYCLE_PASS", "").split(",") if p.strip()]
-        pwds = list(getattr(args, "recycle_pass", []) or []) + env_pwds
-        cleaner = SpaceCleaner(lambda: load_client(cookie_path), args.dst_cid, wl, min_remain, pwds)
+        wl = {w.strip("/") for w in (getattr(args, "clean_root", []) or []) if w and w.strip("/")}
+        if not wl:
+            log("[run] 启用 --auto-clean-below 必须显式指定 --clean-root 白名单目录（绝不隐式推导）")
+            return 1
         try:
+            r_pwd = load_recycle_password(getattr(args, "recycle_pass_file", "") or None)
+            cleaner = SpaceCleaner(lambda: load_client(cookie_path), limiter, pause, args.dst_cid, wl, min_remain, r_pwd)
             cleaner.ensure_space("启动前检查")
         except FatalError as e:
             log(f"[run] {e}")
             return 1
 
-    limiter, pause = RateLimiter(args.rate), Pause()
     reader = RangeReader(args)
     stop = threading.Event()
     fatal: list[str] = []
@@ -1272,13 +1332,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-sha1-file", action="append", default=[],
                    help="115 已有 SHA1 清单（.json/.json.gz/.txt），命中直接标为 in_115 跳过，可重复")
     p.add_argument("--auto-clean-below", default="0",
-                   help="小号测大库自动清空间阈值，如 2T / 5T（默认 0 关闭）；低于该值或遇 410 自动删白名单测试目录并清回收站")
+                   help="小号测大库自动清空间阈值，如 2T / 5T（默认 0 关闭）；需显式配合 --clean-root 使用，仅精准清理本次删除目录")
     p.add_argument("--clean-root", action="append", default=[],
-                   help="允许自动清理的 115 测试顶层目录白名单（可重复；未传时默认取 --dst-path 首段，绝不删白名单外目录）")
+                   help="允许自动删除的 115 测试顶层目录白名单（可重复；启用 --auto-clean-below 时必填，绝不隐式取 --dst-path）")
     p.add_argument("--clean-every", type=int, default=500,
                    help="启用 --auto-clean-below 时每处理多少个文件检查一次剩余空间（默认 500）")
-    p.add_argument("--recycle-pass", action="append", default=[],
-                   help="115 回收站密码，可重复提供多个备用密码（也可用环境变量 GD115_RECYCLE_PASS 逗号分隔）")
+    p.add_argument("--recycle-pass-file", default="",
+                   help="115 回收站单密码文件路径（也可用环境变量 GD115_RECYCLE_PASS 提供单个密码，避免命令行泄露与多密码试探）")
     p.add_argument("-v", "--verbose", action="store_true", help="成功的文件也逐条打印")
     p.set_defaults(func=cmd_run)
 
@@ -1317,6 +1377,8 @@ def main(argv: list[str] | None = None) -> int:
                 parse_size(getattr(args, opt))
             except ValueError as e:
                 ap.error(f"--{opt.replace('_', '-')}：{e}")
+        if parse_size(args.auto_clean_below) > 0 and not [w for w in args.clean_root if w.strip("/")]:
+            ap.error("启用 --auto-clean-below 时必须显式指定至少一个 --clean-root 白名单目录")
     if args.cmd in ("scan", "run") and not shutil.which("rclone"):
         ap.error("找不到 rclone，请先安装并加入 PATH")
     return args.func(args)

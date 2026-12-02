@@ -420,14 +420,14 @@ class UploadSmallTest(unittest.TestCase):
 
 class SpaceCleanerTest(unittest.TestCase):
     class FakeSpaceClient:
-        def __init__(self, remain_seq, dirs, rb_pass=0, good_pwd=None):
+        def __init__(self, remain_seq, dirs, rb_items, rb_pass=0, good_pwd=None):
             self.remain_seq = list(remain_seq)
             self.dirs = dirs
+            self.rb_items = list(rb_items)
             self.rb_pass = rb_pass
             self.good_pwd = good_pwd
-            self.rb_count = 1
             self.deleted_cids = []
-            self.clean_pwds = []
+            self.clean_payloads = []
 
         def fs_index_info(self):
             rem = self.remain_seq[0] if len(self.remain_seq) == 1 else self.remain_seq.pop(0)
@@ -441,18 +441,25 @@ class SpaceCleanerTest(unittest.TestCase):
             return {"state": True}
 
         def recyclebin_list(self, payload):
-            return {"count": self.rb_count, "rb_pass": self.rb_pass}
+            return {"count": len(self.rb_items), "rb_pass": self.rb_pass, "data": list(self.rb_items)}
 
         def recyclebin_clean(self, payload=None):
+            self.clean_payloads.append(payload)
             pwd = (payload or {}).get("password")
-            self.clean_pwds.append(pwd)
-            if self.good_pwd is None or pwd == self.good_pwd:
-                self.rb_count = 0
-                return {"state": True}
-            return {"state": False, "error": "wrong password"}
+            if self.rb_pass and self.good_pwd is not None and pwd != self.good_pwd:
+                return {"state": False, "error": "安全密钥错误"}
+            tids = set(str((payload or {}).get("tid", "")).split(","))
+            self.rb_items = [x for x in self.rb_items if str(x.get("id")) not in tids]
+            return {"state": True}
 
-    def test_whitelist_only_and_password_fallback(self):
+    def test_selective_tid_clean_and_rate_limiter_enforced(self):
         tib = 1024 ** 4
+        now_ts = 1_700_000_000
+        rb_items = [
+            {"id": "tid_test", "file_name": "test_dir", "cid": 0, "dtime": now_ts},
+            {"id": "tid_old_same_name", "file_name": "test_dir", "cid": 0, "dtime": now_ts - 3600},
+            {"id": "tid_user_file", "file_name": "my_important_doc", "cid": 0, "dtime": now_ts},
+        ]
         cli = self.FakeSpaceClient(
             remain_seq=[1 * tib, 25 * tib],
             dirs=[
@@ -460,17 +467,49 @@ class SpaceCleanerTest(unittest.TestCase):
                 {"cid": 102, "n": "personal_keep"},
                 {"cid": 103, "fid": 999, "n": "test_dir"},  # 同名文件不删
             ],
+            rb_items=rb_items,
             rb_pass=1,
-            good_pwd="172711",
+            good_pwd="secret",
         )
-        cleaner = gd115.SpaceCleaner(lambda: cli, 0, {"test_dir"}, 2 * tib, ["869307", "172711"], sleep=lambda _: None)
+        wait_calls = []
+
+        class CountingLimiter(gd115.RateLimiter):
+            def wait(self):
+                wait_calls.append(1)
+
+        cleaner = gd115.SpaceCleaner(
+            lambda: cli, CountingLimiter(1000), gd115.Pause(), 0,
+            {"test_dir"}, 2 * tib, "secret", sleep=lambda _: None, clock=lambda: now_ts,
+        )
         rem = cleaner.ensure_space("low space")
         self.assertEqual(cli.deleted_cids, [101])
-        self.assertEqual(cli.clean_pwds, ["869307", "172711"])
+        # 仅精准永久删除本次删掉的 tid_test，绝不触碰用户原有回收站文件与历史同名项
+        self.assertEqual(cli.clean_payloads, [{"tid": "tid_test", "password": "secret"}])
+        self.assertEqual([x["id"] for x in cli.rb_items], ["tid_old_same_name", "tid_user_file"])
         self.assertEqual(rem, 25 * tib)
+        # 所有 115 调用（fs_index_info / fs_files / fs_delete / recyclebin_list / recyclebin_clean）均过限速器
+        self.assertGreaterEqual(len(wait_calls), 6)
+
+    def test_wrong_password_stops_immediately_without_looping(self):
+        tib = 1024 ** 4
+        now_ts = 1_700_000_000
+        cli = self.FakeSpaceClient(
+            remain_seq=[1 * tib],
+            dirs=[{"cid": 101, "n": "test_dir"}],
+            rb_items=[{"id": "tid_1", "file_name": "test_dir", "cid": 0, "dtime": now_ts}],
+            rb_pass=1,
+            good_pwd="right_pwd",
+        )
+        cleaner = gd115.SpaceCleaner(
+            lambda: cli, fast_limiter(), gd115.Pause(), 0,
+            {"test_dir"}, 2 * tib, "wrong_pwd", sleep=lambda _: None, clock=lambda: now_ts,
+        )
+        with self.assertRaises(gd115.FatalError):
+            cleaner.clean("low")
+        self.assertEqual(len(cli.clean_payloads), 1)  # 密码错误只试 1 次即停
 
     def test_empty_whitelist_rejected(self):
-        cleaner = gd115.SpaceCleaner(lambda: None, 0, set(), 2 * 1024 ** 4, sleep=lambda _: None)
+        cleaner = gd115.SpaceCleaner(lambda: None, fast_limiter(), gd115.Pause(), 0, set(), 2 * 1024 ** 4, sleep=lambda _: None)
         with self.assertRaises(gd115.FatalError):
             cleaner.clean("test")
 
@@ -547,6 +586,10 @@ class CliTest(unittest.TestCase):
     def test_bad_auto_clean_below(self):
         with self.assertRaises(SystemExit):
             gd115.main(["run", "--src", "x", "--auto-clean-below", "bad"])
+
+    def test_auto_clean_requires_explicit_clean_root(self):
+        with self.assertRaises(SystemExit):
+            gd115.main(["run", "--src", "x", "--dst-path", "personal/test", "--auto-clean-below", "2T"])
 
     def test_bad_upload_small_max(self):
         with self.assertRaises(SystemExit):

@@ -197,12 +197,14 @@ rclone lsjson gd: --drive-root-folder-id <文件夹ID> --max-depth 1 --hash --ha
 - 每行输出末尾的 `t=a/b/c` 是耗时（秒）：第一次 115 请求 / Google 范围读取 / 第二次 115 请求。
 - 字幕、nfo、海报等附属小文件默认直接跳过（不调用 115，状态记为 `skipped`），见 `--skip-ext` / `--skip-below`。
 - **元数据/小文件直传模式（`--upload-small`）**：加上 `--upload-small` 后，命中 `--skip-ext`（如 `nfo,srt,ass,jpg,png`）或小于 `--skip-below` 且不超过 `--upload-small-max`（默认 `20M`）的小文件不再跳过，也不走秒传接口，而是通过本地 `rclone serve http` 拉取后直接调用 115 直传接口（`upload_file_sample`）上传到对应子目录，状态记为 `uploaded`（即使 Google 未提供 SHA1 的小元数据文件也能直接上传）。
-- **小号自动清空间 & 清回收站（`--auto-clean-below`）**：用小空间账号批量测试 PB 级大库是否可秒传时，可开启：
+- **小号自动清空间 & 精准清回收站（`--auto-clean-below`）**：用小空间账号批量测试 PB 级大库是否可秒传时，可开启：
   ```bash
   .venv/bin/python gd115.py run --src <文件夹ID> --dst-path "测试库/剧集" \
-    --auto-clean-below 2T --clean-root "测试库" --recycle-pass 123456 --clean-every 500
+    --auto-clean-below 2T --clean-root "测试库" --recycle-pass-file ~/.config/gdrive-115-rapid/rb-pass.txt --clean-every 500
   ```
-  每处理 `--clean-every` 个文件检查一次剩余空间，低于阈值或运行中遇到 `code=410 剩余空间不足` 时，自动暂停派发、仅删除 `--clean-root` 白名单内的测试顶层目录（绝不触碰白名单外的个人文件）并自动清空回收站（支持无密及多个候选密码），待空间释放后自动重试并无缝续跑。
+  - **强制显式白名单**：必须显式传入 `--clean-root`（绝不隐式截取 `--dst-path`，防止误删已有个人目录）。
+  - **精准删除回收站条目**：回收站仅按本次删掉的目录名、父目录 `cid` 与删除时间戳匹配对应 `tid` 精准永久删除，**绝不清空用户回收站里的其他个人文件**。
+  - **单密码防锁死 + 全链路限速**：安全密码只支持通过 `--recycle-pass-file` 或 `GD115_RECYCLE_PASS` 提供单个密码（密码错误立即报错停止，不轮询试探）；所有查空间、删目录与回收站调用全部纳入全局 `--rate` 限速器。
 - **跳过 115 已有文件（`--skip-sha1-file`）**：传入已有 115 SHA1 清单（`.json` / `.json.gz` / 每行一个 SHA1 的 `.txt`），命中即标为 `in_115` 跳过，避免重复验证。
 - 每处理完一个文件，立即把完整秒传参数记入状态库的 `rapid_log` 表，并追加到状态库旁的 `<库名>.rapid.jsonl`：
 
@@ -290,10 +292,10 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | `--upload-small` | 关 | 对命中 `--skip-ext` 或小于 `--skip-below` 的元数据/小文件直接下载上传（不走秒传） |
 | `--upload-small-max` | `20M` | `--upload-small` 单文件体积上限，防止大文件误走直传 |
 | `--skip-sha1-file` | 空 | 115 已有 SHA1 清单（`.json`/`.json.gz`/`.txt`，可重复），命中标 `in_115` 跳过 |
-| `--auto-clean-below` | `0`（关） | 剩余空间低于该阈值（如 `2T`）或遇 `410` 时自动删白名单测试目录并清回收站 |
-| `--clean-root` | `--dst-path` 首段 | 允许自动删除的 115 顶层目录白名单（可重复） |
+| `--auto-clean-below` | `0`（关） | 剩余空间低于该阈值（如 `2T`）或遇 `410` 时自动清理显式白名单测试目录（需配合 `--clean-root`） |
+| `--clean-root` | 空（必填） | 允许自动删除的 115 顶层目录白名单（可重复；启用 `--auto-clean-below` 时必填，绝不隐式取 `--dst-path`） |
 | `--clean-every` | `500` | 每处理多少个文件检查一次 115 剩余空间 |
-| `--recycle-pass` | 空 | 回收站密码（可重复，也可用 `GD115_RECYCLE_PASS` 逗号分隔） |
+| `--recycle-pass-file` | 空 | 回收站单密码文件路径（也可用环境变量 `GD115_RECYCLE_PASS` 提供单个密码，错即停不试探） |
 | `-v` | 关 | 成功的文件也逐条打印 |
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
