@@ -766,12 +766,6 @@ def cmd_run(args) -> int:
         log(f"[run] 快照为空，先执行 scan（db={con.db_path}）")
         return 1
 
-    # 1. 可选跳过 115 已有 SHA1
-    for sf in getattr(args, "skip_sha1_file", []) or []:
-        shas = load_sha1_set(Path(sf))
-        n_in115 = apply_existing_sha1_skips(con, shas)
-        log(f"[run] 加载 115 已有 SHA1 ({sf}): {len(shas):,} 条，跳过已存在文件 {n_in115:,} 个")
-
     exts = {e.strip().lower().lstrip(".") for e in args.skip_ext.split(",") if e.strip()}
     below = parse_size(args.skip_below)
     upload_small = bool(getattr(args, "upload_small", False))
@@ -781,6 +775,12 @@ def cmd_run(args) -> int:
         log(f"[run] 跳过小文件/附属文件 {n_skip} 个（--skip-ext / --skip-below，不调用 115）")
     if upload_small:
         log(f"[run] 已开启元数据/小文件直传模式（命中 --skip-ext 或 <{args.skip_below} 且 <={args.upload_small_max} 不走秒传，直接上传）")
+
+    # 可选跳过 115 已有 SHA1（放在 apply_skips 之后，连刚恢复的小文件若 115 已有也能跳过）
+    for sf in getattr(args, "skip_sha1_file", []) or []:
+        shas = load_sha1_set(Path(sf))
+        n_in115 = apply_existing_sha1_skips(con, shas)
+        log(f"[run] 加载 115 已有 SHA1 ({sf}): {len(shas):,} 条，跳过已存在文件 {n_in115:,} 个")
 
     todo = select_todo(con, args.retry_errors, args.retry_not_instant, args.limit, allow_no_hash=upload_small)
     log(f"[run] 待处理 {len(todo)} 个 -> 115 cid={args.dst_cid} path='{args.dst_path}' "
