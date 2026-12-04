@@ -65,7 +65,7 @@ from batch115 import (
 
 warnings.filterwarnings("ignore")
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 APP = "gdrive-115-rapid"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -75,6 +75,7 @@ DEFAULT_AUTH_COOKIE = os.environ.get("GD115_AUTH_COOKIE", "").strip()
 DEFAULT_STATE_DIR = Path(os.environ.get("GD115_STATE_DIR") or XDG_STATE / APP)
 MAX_RATE = 5.0
 DEFAULT_SOCKET_TIMEOUT = 30.0
+DEFAULT_BATCH_SOCKET_TIMEOUT = 120.0
 DEFAULT_UPLOAD_SMALL_MAX = "20M"
 
 
@@ -1414,7 +1415,7 @@ def _collect_cli_ids(fids: list[str], fids_file: str) -> list[str]:
 
 
 def cmd_batch(args) -> int:
-    socket.setdefaulttimeout(DEFAULT_SOCKET_TIMEOUT)
+    socket.setdefaulttimeout(DEFAULT_BATCH_SOCKET_TIMEOUT)
     action = args.batch_cmd
     as_json = bool(getattr(args, "json_out", False))
     cookie_path = Path(args.cookie)
@@ -1455,7 +1456,14 @@ def cmd_batch(args) -> int:
             log(f"[batch] {e}")
             return 1
 
-    ops = P115BatchOps(client, limiter, pause, fatal_cls=FatalError, relogin_mgr=relogin_mgr)
+    ops = P115BatchOps(
+        client,
+        limiter,
+        pause,
+        fatal_cls=FatalError,
+        relogin_mgr=relogin_mgr,
+        logger=None if as_json else log,
+    )
     try:
         if action == "mkdirs":
             paths = list(args.path or [])

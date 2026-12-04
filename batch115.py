@@ -60,7 +60,8 @@ DEFAULT_MOVE_BATCH = 50_000
 DEFAULT_CONFLICT_BATCH = 5_000
 DEFAULT_RENAME_BATCH = 1_000
 MAX_RENAME_BATCH = 1_000
-DEFAULT_DELETE_BATCH = 5_000
+# 实测 115 跨目录批量删除每批 200 个约 5~6s 最稳（1000 个容易触发 30s 超时）
+DEFAULT_DELETE_BATCH = 200
 
 VALID_CONFLICT_ACTIONS = ("skip", "abort", "keep_both", "merge", "replace")
 NATIVE_CONFLICT_POLICIES = ("keep_both", "merge", "replace")
@@ -426,6 +427,7 @@ class P115BatchOps:
         retries: int = 3,
         sleep=time.sleep,
         risk_pause_seconds: float = 60.0,
+        logger=None,
     ):
         self.client = client
         self.limiter = limiter if limiter is not None else _NoopLimiter()
@@ -436,6 +438,7 @@ class P115BatchOps:
         self.retries = max(1, int(retries))
         self.sleep = sleep
         self.risk_pause_seconds = risk_pause_seconds
+        self.logger = logger
 
         self._dir_lock = threading.Lock()
         self.dir_cache: dict[tuple[int, str], int] = {}
@@ -842,10 +845,18 @@ class P115BatchOps:
 
         renamed = 0
         executed_chunks = 0
+        total_chunks = (len(clean_pairs) + step - 1) // step if clean_pairs else 0
+        t0 = time.monotonic()
         for part in chunked(clean_pairs, step):
             executed_chunks += 1
+            t1 = time.monotonic()
             self._call("fs_rename", self.client.fs_rename, part)
             renamed += len(part)
+            if self.logger and total_chunks > 1:
+                self.logger(
+                    f"[batch rename] chunk {executed_chunks}/{total_chunks} "
+                    f"renamed={renamed}/{len(clean_pairs)} ({time.monotonic() - t1:.1f}s / total {time.monotonic() - t0:.1f}s)"
+                )
 
         return {
             "dry_run": False,
@@ -879,11 +890,19 @@ class P115BatchOps:
 
         deleted = 0
         executed_chunks = 0
+        total_chunks = (len(ids) + step - 1) // step
+        t0 = time.monotonic()
         with self.serial_lock:
             for part in chunked(ids, step):
                 executed_chunks += 1
+                t1 = time.monotonic()
                 self._call("fs_delete", self.client.fs_delete, part)
                 deleted += len(part)
+                if self.logger and total_chunks > 1:
+                    self.logger(
+                        f"[batch delete] chunk {executed_chunks}/{total_chunks} "
+                        f"deleted={deleted}/{len(ids)} ({time.monotonic() - t1:.1f}s / total {time.monotonic() - t0:.1f}s)"
+                    )
 
         return {
             "dry_run": False,

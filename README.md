@@ -286,7 +286,7 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 | `fs_makedirs_app` (`batch mkdirs` / `ensure_dir`) | 一次调用建好整条多级路径（最多 25 级），目录已存在时幂等返回原 `cid`，带本地线程安全缓存 | 替代 `fs_dir_getid` 查/建目录，每个目录省 1 次调用并避开 405 拦截；已自动用于 `--upload-small` 小文件直传 |
 | `fs_move_check_conflict` + `fs_move` (`batch move` / `batch_move`) | 同目标目录单批最多移动 **50,000** 个 ID；强制串行执行（不并发）；默认先校验目标目录存在（防悬空节点）并先查同名冲突（默认 `skip` 防覆盖，也支持 `abort` / `keep_both` / `merge` / `replace`） | 洗版归档、按目标目录分组批量移动 |
 | `fs_rename` (`batch rename` / `batch_rename`) | **跨目录全局攒批**，默认每批 **1,000** 个一次提交；提供原名时自动校验保留扩展名，防止 115 截断最后一个 `.` 后的内容 | 剧集补库 / 批量规范命名 |
-| `fs_delete` (`batch delete` / `batch_delete`) | 强制串行批量删除（默认每批 5,000，与移动/回收站操作共用互斥锁） | 批量删除洗版旧文件 |
+| `fs_delete` (`batch delete` / `batch_delete`) | 强制串行批量删除（默认每批 **200**，跨目录散删实测每批约 5s 最稳不超时；`batch` 默认 socket 超时 120s，带分批进度打印，与移动/回收站共用互斥锁） | 批量删除洗版旧文件、清理散落 NFO |
 
 > 说明：刻意**不使用** `tool.batch_mkdir`（其底层仅并发调用单目录接口，易突破 115 每秒 3 次限速）以及 `fs_rename_set_names` / `fs_rename_reset_names`（网页规则模拟接口，`fs_rename` 已够用）。
 
