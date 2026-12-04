@@ -850,6 +850,71 @@ class AutoReloginTest(unittest.TestCase):
             self.assertEqual(len(auth_calls), 2)
 
 
+class CD2CacheSyncTest(unittest.TestCase):
+    def _make_cd2_db(self, path: Path):
+        con = gd115.sqlite3.connect(str(path))
+        con.executescript(
+            """
+            CREATE TABLE cached_item (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, path TEXT NOT NULL UNIQUE, insert_time INTEGER NOT NULL);
+            CREATE TABLE files (id TEXT NOT NULL, parent_id INTEGER NOT NULL, name TEXT NOT NULL, file_type INTEGER NOT NULL,
+                                size INTEGER NOT NULL, create_time INTEGER NOT NULL, access_time INTEGER NOT NULL, write_time INTEGER NOT NULL,
+                                api_name TEXT NOT NULL, api_user TEXT NOT NULL, thumbnail_url TEXT, preview_url TEXT, file_hash TEXT,
+                                custom_data TEXT, original_name TEXT NOT NULL, PRIMARY KEY (id, api_name, api_user));
+            CREATE TABLE entry_properties (file_id TEXT NOT NULL, api_name TEXT NOT NULL, api_user TEXT NOT NULL,
+                                           PRIMARY KEY (file_id, api_name, api_user));
+            INSERT INTO cached_item(id, path, insert_time) VALUES
+                (1, '/115', 1),
+                (2, '/115/Movies', 1),
+                (3, '/115/Movies/SubDir', 1),
+                (4, '/115/Trash', 1);
+            INSERT INTO files VALUES
+                ('d_movies', 1, 'Movies', 3, 0, 1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'Movies'),
+                ('d_trash',  1, 'Trash',  3, 0, 1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'Trash'),
+                ('d_sub',    2, 'SubDir', 3, 0, 1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'SubDir'),
+                ('f1',       2, 'a.mkv',  4, 100, 1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'a.mkv'),
+                ('f2',       2, 'b.nfo',  4, 10,  1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'b.nfo'),
+                ('f_sub',    3, 'c.mkv',  4, 200, 1, 1, 1, '115open', '25879017', NULL, NULL, NULL, NULL, 'c.mkv'),
+                ('f2',       2, 'other.nfo', 4, 10, 1, 1, 1, '115open', '325636666', NULL, NULL, NULL, NULL, 'other.nfo');
+            INSERT INTO entry_properties VALUES ('f2', '115open', '25879017'), ('f2', '115open', '325636666');
+            """
+        )
+        con.commit()
+        con.close()
+
+    def test_cd2_sync_delete_rename_move_and_account_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d, "dir_cache.sqlite")
+            self._make_cd2_db(db)
+            cli = BatchOpsTest.FakeBatchClient(valid_cids={0})
+            cli.fs_files = lambda payload: {"state": True, "data": []}
+            sync = gd115.CD2CacheSync(db, api_user="25879017")
+            ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), cd2_sync=sync, sleep=lambda _: None)
+
+            # 1) 删除 f2：只删 25879017 账号，不影响 325636666 账号同 fid 记录
+            ops.batch_delete(["f2"])
+            con = gd115.sqlite3.connect(str(db))
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM files WHERE id='f2' AND api_user='25879017'").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM files WHERE id='f2' AND api_user='325636666'").fetchone()[0], 1)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM entry_properties WHERE file_id='f2' AND api_user='25879017'").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM entry_properties WHERE file_id='f2' AND api_user='325636666'").fetchone()[0], 1)
+
+            # 2) 改名文件 f1 与目录 d_sub（级联更新 cached_item.path）
+            ops.batch_rename([("f1", "a_new.mkv"), ("d_sub", "SubDirNew")])
+            self.assertEqual(con.execute("SELECT name, original_name FROM files WHERE id='f1'").fetchone(), ("a_new.mkv", "a_new.mkv"))
+            self.assertEqual(con.execute("SELECT path FROM cached_item WHERE id=3").fetchone()[0], "/115/Movies/SubDirNew")
+
+            # 3) 移动 f1 与目录 d_sub 到已缓存目标 d_trash（更新 parent_id 与 cached_item.path）
+            sync.sync_move(["f1", "d_sub"], "d_trash")
+            self.assertEqual(con.execute("SELECT parent_id FROM files WHERE id='f1'").fetchone()[0], 4)
+            self.assertEqual(con.execute("SELECT path FROM cached_item WHERE id=3").fetchone()[0], "/115/Trash/SubDirNew")
+
+            # 4) 删除目录 d_sub：级联清除子树文件 f_sub 与 cached_item
+            ops.batch_delete(["d_sub"])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM files WHERE id IN ('d_sub', 'f_sub')").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM cached_item WHERE id=3").fetchone()[0], 0)
+            con.close()
+
+
 class CliTest(unittest.TestCase):
     def test_rate_cap(self):
         with self.assertRaises(SystemExit):

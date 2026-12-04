@@ -50,6 +50,7 @@ from batch115 import (
     BatchConflictError,
     BatchError,
     BatchFatalError,
+    CD2CacheSync,
     CookieReloginManager,
     DEFAULT_DELETE_BATCH,
     DEFAULT_MOVE_BATCH,
@@ -65,7 +66,7 @@ from batch115 import (
 
 warnings.filterwarnings("ignore")
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 APP = "gdrive-115-rapid"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -1456,12 +1457,23 @@ def cmd_batch(args) -> int:
             log(f"[batch] {e}")
             return 1
 
+    cd2_sync = None
+    cd2_db_arg = str(getattr(args, "cd2_db", "") or "").strip()
+    if cd2_db_arg and not dry_run:
+        cd2_user = str(getattr(args, "cd2_user", "") or "").strip()
+        if not cd2_user and client is not None:
+            cd2_user = str(getattr(client, "user_id", "") or "").strip()
+        if not cd2_user and cookie_path.exists():
+            cd2_user = parse_cookie_meta(cookie_path.read_text(encoding="utf-8").strip())[0] or ""
+        cd2_sync = CD2CacheSync(cd2_db_arg, api_user=cd2_user, logger=None if as_json else log)
+
     ops = P115BatchOps(
         client,
         limiter,
         pause,
         fatal_cls=FatalError,
         relogin_mgr=relogin_mgr,
+        cd2_sync=cd2_sync,
         logger=None if as_json else log,
     )
     try:
@@ -1667,6 +1679,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="自动重登目标工作端（如 wechatmini / os_linux；留空默认从工作 cookie UID 自动识别）")
         sp.add_argument("--rate", type=float, default=3.0,
                         help=f"115 调用上限，次/秒（默认 3，最大 {MAX_RATE:g}）")
+        sp.add_argument("--cd2-db", default="",
+                        help="可选：CloudDrive2 dir_cache.sqlite 路径（默认关闭；指定后在 115 批量删除/改名/移动成功后自动按当前账号回写同步本地缓存）")
+        sp.add_argument("--cd2-user", default="",
+                        help="配合 --cd2-db 使用的 115 api_user（留空自动取当前 cookie 的 user_id，防止多账号串写）")
         sp.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出结果")
 
     bp = bsub.add_parser("mkdirs", help="通过 fs_makedirs_app 一次创建多级目录并幂等返回 cid（替代 fs_dir_getid）")

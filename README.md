@@ -302,8 +302,9 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 # 3. 跨目录全局攒批改名（每 1,000 个一次请求；JSON 支持 dict / [[fid,name]] / [{fid,old_name,new_name}]）
 .venv/bin/python gd115.py batch rename --map-file rename.json --apply
 
-# 4. 串行批量删除
+# 4. 串行批量删除（若本机使用 CloudDrive2 永久缓存，可附加 --cd2-db 自动回写同步）
 .venv/bin/python gd115.py batch delete --fids-file delete_ids.txt --apply
+.venv/bin/python gd115.py batch delete --fids-file delete_ids.txt --cd2-db /root/Waytech/CloudDrive2/dir_cache.sqlite --apply
 
 # 5. 一键执行结构化批量计划（按 mkdirs -> renames -> moves -> deletes 顺序）
 .venv/bin/python gd115.py batch plan --file wash_plan.json          # 先离线预览
@@ -365,7 +366,7 @@ ops.batch_delete(delete_fids)                                        # 串行批
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
 `html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`、`--update-tags`、`--extra-115-sha1`（可重复）、`--no-rapid-btn`。
-`batch` 参数：子命令 `mkdirs` / `move` / `rename` / `delete` / `plan` / `relogin`，共用 `--cookie`、`--auth-cookie`、`--relogin-app`、`--rate`、`--json`（`move`/`rename`/`delete`/`plan` 默认 dry-run，加 `--apply` 才真正写入 115）。
+`batch` 参数：子命令 `mkdirs` / `move` / `rename` / `delete` / `plan` / `relogin`，共用 `--cookie`、`--auth-cookie`、`--relogin-app`、`--rate`、`--cd2-db`（默认关闭，仅指定时才在 115 成功后自动按 `api_user` 回写同步 CloudDrive2 `dir_cache.sqlite`）、`--cd2-user`、`--json`（`move`/`rename`/`delete`/`plan` 默认 dry-run，加 `--apply` 才真正写入 115）。
 
 ## 限速与风控
 

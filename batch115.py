@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -393,6 +394,247 @@ class CookieReloginManager:
             return new_client, new_cookie_str
 
 
+class CD2CacheSync:
+    """可选的 CloudDrive2 dir_cache.sqlite 后置回写同步器（默认关闭，仅传 --cd2-db 时启用）。
+
+    设计原则：
+    - 仅在 115 原生批量 API 实际执行成功后回写，绝不超前修改本地缓存；
+    - 严格按 api_name LIKE '115%' 且 api_user=<115 user_id> 隔离账号，多 115 账号同库互不干扰；
+    - 全部使用 SQLite WAL 短事务（timeout=30s），不锁死正在运行的 CloudDrive2 服务；
+    - 目录删除/改名/移动时自动级联维护 cached_item 子树路径，避免孤儿目录残留。
+    """
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        api_user: str = "",
+        timeout: float = 30.0,
+        logger=None,
+    ):
+        self.db_path = Path(db_path)
+        self.api_user = str(api_user or "").strip()
+        self.timeout = float(timeout)
+        self.logger = logger
+        self._lock = threading.Lock()
+
+    def _log(self, msg: str) -> None:
+        if self.logger:
+            self.logger(msg)
+
+    def _user_clause(self) -> tuple[str, tuple[Any, ...]]:
+        if self.api_user:
+            return "api_name LIKE '115%' AND api_user = ?", (self.api_user,)
+        return "api_name LIKE '115%'", ()
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(str(self.db_path), timeout=self.timeout)
+        con.execute(f"PRAGMA busy_timeout = {int(self.timeout * 1000)}")
+        return con
+
+    @staticmethod
+    def _join_cd2_path(parent_path: str, name: str) -> str:
+        base = (parent_path or "").rstrip("/")
+        return f"{base}/{name}" if base else f"/{name}"
+
+    def _delete_dir_subtrees(self, con: sqlite3.Connection, dir_paths: list[str], u_sql: str, u_args: tuple) -> tuple[int, int]:
+        removed_files = 0
+        removed_dirs = 0
+        for dpath in dir_paths:
+            norm = dpath.rstrip("/")
+            if not norm or norm == "/":
+                continue
+            like_pat = norm + "/%"
+            cids = [
+                r[0]
+                for r in con.execute(
+                    "SELECT id FROM cached_item WHERE path = ? OR path LIKE ?",
+                    (norm, like_pat),
+                ).fetchall()
+            ]
+            if not cids:
+                continue
+            for part in chunked(cids, 400):
+                ph = ",".join("?" * len(part))
+                sub_fids = [
+                    r[0]
+                    for r in con.execute(
+                        f"SELECT id FROM files WHERE parent_id IN ({ph}) AND {u_sql}",
+                        (*part, *u_args),
+                    ).fetchall()
+                ]
+                cur = con.execute(
+                    f"DELETE FROM files WHERE parent_id IN ({ph}) AND {u_sql}",
+                    (*part, *u_args),
+                )
+                removed_files += cur.rowcount
+                for fp in chunked(sub_fids, 400):
+                    fph = ",".join("?" * len(fp))
+                    con.execute(
+                        f"DELETE FROM entry_properties WHERE file_id IN ({fph}) AND {u_sql}",
+                        (*fp, *u_args),
+                    )
+                cur_d = con.execute(f"DELETE FROM cached_item WHERE id IN ({ph})", part)
+                removed_dirs += cur_d.rowcount
+        return removed_files, removed_dirs
+
+    def _rewrite_dir_path(self, con: sqlite3.Connection, old_path: str, new_path: str) -> int:
+        old_norm = old_path.rstrip("/")
+        new_norm = new_path.rstrip("/")
+        if not old_norm or not new_norm or old_norm == new_norm or old_norm == "/":
+            return 0
+        # 避免目标路径已存在引发 UNIQUE 冲突：先删掉冲突目标的旧子树
+        con.execute("DELETE FROM cached_item WHERE path = ? OR path LIKE ?", (new_norm, new_norm + "/%"))
+        cur1 = con.execute("UPDATE cached_item SET path = ? WHERE path = ?", (new_norm, old_norm))
+        prefix_len = len(old_norm) + 1
+        cur2 = con.execute(
+            "UPDATE cached_item SET path = ? || SUBSTR(path, ?) WHERE path LIKE ?",
+            (new_norm, prefix_len, old_norm + "/%"),
+        )
+        return cur1.rowcount + cur2.rowcount
+
+    def _resolve_dst_dir(self, con: sqlite3.Connection, dst_cid: int | str, u_sql: str, u_args: tuple) -> tuple[int | None, str | None]:
+        dst_str = str(dst_cid).strip()
+        if dst_str == "0":
+            row = con.execute(
+                f"""
+                SELECT ci.id, ci.path FROM cached_item ci
+                WHERE EXISTS (SELECT 1 FROM files f WHERE f.parent_id = ci.id AND {u_sql})
+                ORDER BY LENGTH(ci.path) ASC LIMIT 1
+                """,
+                u_args,
+            ).fetchone()
+            return (int(row[0]), str(row[1])) if row else (None, None)
+
+        row = con.execute(
+            f"""
+            SELECT f.name, ci.path
+            FROM files f JOIN cached_item ci ON f.parent_id = ci.id
+            WHERE f.id = ? AND f.file_type = 3 AND {u_sql}
+            LIMIT 1
+            """,
+            (str(dst_cid), *u_args),
+        ).fetchone()
+        if not row:
+            return None, None
+        full_path = self._join_cd2_path(row[1], row[0])
+        ci = con.execute("SELECT id, path FROM cached_item WHERE path = ?", (full_path,)).fetchone()
+        return (int(ci[0]), str(ci[1])) if ci else (None, full_path)
+
+    def sync_delete(self, fids: Iterable[int | str]) -> dict[str, int]:
+        ids = dedupe_ids(fids)
+        if not ids or not self.db_path.exists():
+            return {"files_deleted": 0, "props_deleted": 0, "dirs_deleted": 0}
+        u_sql, u_args = self._user_clause()
+        files_del = props_del = dirs_del = 0
+        with self._lock:
+            con = self._connect()
+            try:
+                for part in chunked(ids, 400):
+                    ph = ",".join("?" * len(part))
+                    dir_rows = con.execute(
+                        f"""
+                        SELECT ci.path, f.name
+                        FROM files f JOIN cached_item ci ON f.parent_id = ci.id
+                        WHERE f.id IN ({ph}) AND f.file_type = 3 AND {u_sql}
+                        """,
+                        (*part, *u_args),
+                    ).fetchall()
+                    dir_paths = [self._join_cd2_path(p, n) for p, n in dir_rows]
+                    if dir_paths:
+                        sub_f, sub_d = self._delete_dir_subtrees(con, dir_paths, u_sql, u_args)
+                        files_del += sub_f
+                        dirs_del += sub_d
+                    c1 = con.execute(f"DELETE FROM files WHERE id IN ({ph}) AND {u_sql}", (*part, *u_args))
+                    c2 = con.execute(f"DELETE FROM entry_properties WHERE file_id IN ({ph}) AND {u_sql}", (*part, *u_args))
+                    files_del += c1.rowcount
+                    props_del += c2.rowcount
+                    con.commit()
+            finally:
+                con.close()
+        return {"files_deleted": files_del, "props_deleted": props_del, "dirs_deleted": dirs_del}
+
+    def sync_rename(self, pairs: Iterable[tuple[int | str, str]]) -> dict[str, int]:
+        items = [(str(fid).strip(), str(name)) for fid, name in pairs if str(fid).strip()]
+        if not items or not self.db_path.exists():
+            return {"files_renamed": 0, "dirs_updated": 0}
+        u_sql, u_args = self._user_clause()
+        files_upd = dirs_upd = 0
+        with self._lock:
+            con = self._connect()
+            try:
+                for part in chunked(items, 200):
+                    for fid, new_name in part:
+                        row = con.execute(
+                            f"""
+                            SELECT f.name, f.file_type, ci.path
+                            FROM files f JOIN cached_item ci ON f.parent_id = ci.id
+                            WHERE f.id = ? AND {u_sql}
+                            LIMIT 1
+                            """,
+                            (fid, *u_args),
+                        ).fetchone()
+                        if not row:
+                            continue
+                        old_name, ftype, parent_path = row[0], int(row[1]), row[2]
+                        cur = con.execute(
+                            f"UPDATE files SET name = ?, original_name = ? WHERE id = ? AND {u_sql}",
+                            (new_name, new_name, fid, *u_args),
+                        )
+                        files_upd += cur.rowcount
+                        if ftype == 3 and old_name != new_name:
+                            old_dir = self._join_cd2_path(parent_path, old_name)
+                            new_dir = self._join_cd2_path(parent_path, new_name)
+                            dirs_upd += self._rewrite_dir_path(con, old_dir, new_dir)
+                    con.commit()
+            finally:
+                con.close()
+        return {"files_renamed": files_upd, "dirs_updated": dirs_upd}
+
+    def sync_move(self, fids: Iterable[int | str], dst_cid: int | str) -> dict[str, int]:
+        ids = dedupe_ids(fids)
+        if not ids or not self.db_path.exists():
+            return {"files_moved": 0, "files_evicted": 0, "dirs_updated": 0}
+        u_sql, u_args = self._user_clause()
+        files_moved = files_evicted = dirs_upd = 0
+        with self._lock:
+            con = self._connect()
+            try:
+                dst_pid, dst_path = self._resolve_dst_dir(con, dst_cid, u_sql, u_args)
+                if dst_pid is None or not dst_path:
+                    # 目标目录尚未进 CD2 缓存：仅清理源目录旧缓存，避免伪造无效 parent_id
+                    con.close()
+                    res = self.sync_delete(ids)
+                    return {"files_moved": 0, "files_evicted": res["files_deleted"], "dirs_updated": res["dirs_deleted"]}
+
+                for part in chunked(ids, 400):
+                    ph = ",".join("?" * len(part))
+                    dir_rows = con.execute(
+                        f"""
+                        SELECT f.name, ci.path
+                        FROM files f JOIN cached_item ci ON f.parent_id = ci.id
+                        WHERE f.id IN ({ph}) AND f.file_type = 3 AND {u_sql}
+                        """,
+                        (*part, *u_args),
+                    ).fetchall()
+                    cur = con.execute(
+                        f"UPDATE files SET parent_id = ? WHERE id IN ({ph}) AND {u_sql}",
+                        (dst_pid, *part, *u_args),
+                    )
+                    files_moved += cur.rowcount
+                    for dname, old_parent_path in dir_rows:
+                        old_dir = self._join_cd2_path(old_parent_path, dname)
+                        new_dir = self._join_cd2_path(dst_path, dname)
+                        dirs_upd += self._rewrite_dir_path(con, old_dir, new_dir)
+                    con.commit()
+            finally:
+                try:
+                    con.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return {"files_moved": files_moved, "files_evicted": files_evicted, "dirs_updated": dirs_upd}
+
+
 class _NoopLimiter:
     def wait(self) -> None:
         return None
@@ -424,6 +666,7 @@ class P115BatchOps:
         serial_lock: threading.Lock | None = None,
         fatal_cls: type[Exception] = BatchFatalError,
         relogin_mgr: CookieReloginManager | None = None,
+        cd2_sync: CD2CacheSync | None = None,
         retries: int = 3,
         sleep=time.sleep,
         risk_pause_seconds: float = 60.0,
@@ -435,6 +678,7 @@ class P115BatchOps:
         self.serial_lock = serial_lock if serial_lock is not None else threading.Lock()
         self.fatal_cls = fatal_cls
         self.relogin_mgr = relogin_mgr
+        self.cd2_sync = cd2_sync
         self.retries = max(1, int(retries))
         self.sleep = sleep
         self.risk_pause_seconds = risk_pause_seconds
@@ -730,6 +974,12 @@ class P115BatchOps:
                 else:
                     self._call("fs_move", self.client.fs_move, to_move, pid=target_cid)
                 moved_count += len(to_move)
+                if self.cd2_sync is not None:
+                    try:
+                        self.cd2_sync.sync_move(to_move, target_cid)
+                    except Exception as e:  # noqa: BLE001
+                        if self.logger:
+                            self.logger(f"[cd2-sync] 警告：回写 move 缓存失败（云端已移动成功）：{e}")
 
         return {
             "dry_run": False,
@@ -852,6 +1102,12 @@ class P115BatchOps:
             t1 = time.monotonic()
             self._call("fs_rename", self.client.fs_rename, part)
             renamed += len(part)
+            if self.cd2_sync is not None:
+                try:
+                    self.cd2_sync.sync_rename(part)
+                except Exception as e:  # noqa: BLE001
+                    if self.logger:
+                        self.logger(f"[cd2-sync] 警告：回写 rename 缓存失败（云端已改名成功）：{e}")
             if self.logger and total_chunks > 1:
                 self.logger(
                     f"[batch rename] chunk {executed_chunks}/{total_chunks} "
@@ -898,6 +1154,12 @@ class P115BatchOps:
                 t1 = time.monotonic()
                 self._call("fs_delete", self.client.fs_delete, part)
                 deleted += len(part)
+                if self.cd2_sync is not None:
+                    try:
+                        self.cd2_sync.sync_delete(part)
+                    except Exception as e:  # noqa: BLE001
+                        if self.logger:
+                            self.logger(f"[cd2-sync] 警告：回写 delete 缓存失败（云端已删除成功）：{e}")
                 if self.logger and total_chunks > 1:
                     self.logger(
                         f"[batch delete] chunk {executed_chunks}/{total_chunks} "
