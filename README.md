@@ -8,6 +8,7 @@
 - **元数据/小文件可选直传（`--upload-small`）**：对 `.nfo`、字幕（`.srt`/`.ass`/`.sup` 等）、海报（`.jpg`/`.png`）等附属小文件可直接下载并直传 115，不走秒传接口。
 - **小号测大库自动清空间（`--auto-clean-below`）**：低于空间阈值或遇到 `code=410` 时，自动删除白名单测试目录并清空回收站，支持 PB 级全库无人值守验证，并支持 `--skip-sha1-file` 跳过 115 已有存量。
 - **HTML 115 标签与统计更新（`html --update-tags`）**：一键将目录清单 HTML 中的可秒文件打上简洁 `115` 标签，刷新顶部总览/分库统计卡片，并可选保留每行一键复制完整秒传参数按钮。
+- **115 原生批量操作（`batch` / `batch115.P115BatchOps`）**：基于 `p115client 0.0.9.7.8.3` 封装 `fs_makedirs_app`、`fs_move` + `fs_move_check_conflict`、`fs_rename`（跨目录全局每批 1,000）与 `fs_delete`，替代低效的逐个 FUSE 挂载重命名/移动/删除，内置全局限速、串行互斥锁、冲突预检与防悬空节点保护。
 - **全程不下载大视频**：SHA1 由 Google Drive 直接提供；115 要求二次校验时，只读取它指定的一小段字节（通常几十到几百 KB）。
 
 ## 工作原理
@@ -262,6 +263,54 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 - 开启 `--update-tags` 后，会汇总状态库内所有 `ok` / `in_115` / `uploaded` 以及 `--extra-115-sha1` 里的 SHA1，把所有可秒文件打上简洁的 `115` 标签（目录为 `115 全可秒` / `115 x/y (z%)`），同步刷新 `META` 总览卡片、分库卡片与快捷筛选计数（`115 可秒` / `仅 GD (不可秒)`），且自动解除卡片副标题单行截断。
 - 默认同时保留每个带 SHA1 文件的“秒”按钮，点击复制完整秒传参数 JSON（绿=已秒传，橙=不能秒传，红=出错，灰=未跑）；如只需要更新标签与统计可加 `--no-rapid-btn`。
 
+### 4.6 115 原生批量操作（`batch` / Python `P115BatchOps`）
+
+基于 `p115client 0.0.9.7.8.3` 原生批量接口封装（[batch115.py](batch115.py)），适合洗版、补库整理、批量归档等高频文件操作，效率远高于通过 CD2/FUSE 挂载逐个移动/改名/删除：
+
+| 接口 | 能力与内置保护 | 典型用途 |
+|---|---|---|
+| `fs_makedirs_app` (`batch mkdirs` / `ensure_dir`) | 一次调用建好整条多级路径（最多 25 级），目录已存在时幂等返回原 `cid`，带本地线程安全缓存 | 替代 `fs_dir_getid` 查/建目录，每个目录省 1 次调用并避开 405 拦截；已自动用于 `--upload-small` 小文件直传 |
+| `fs_move_check_conflict` + `fs_move` (`batch move` / `batch_move`) | 同目标目录单批最多移动 **50,000** 个 ID；强制串行执行（不并发）；默认先校验目标目录存在（防悬空节点）并先查同名冲突（默认 `skip` 防覆盖，也支持 `abort` / `keep_both` / `merge` / `replace`） | 洗版归档、按目标目录分组批量移动 |
+| `fs_rename` (`batch rename` / `batch_rename`) | **跨目录全局攒批**，默认每批 **1,000** 个一次提交；提供原名时自动校验保留扩展名，防止 115 截断最后一个 `.` 后的内容 | 剧集补库 / 批量规范命名 |
+| `fs_delete` (`batch delete` / `batch_delete`) | 强制串行批量删除（默认每批 5,000，与移动/回收站操作共用互斥锁） | 批量删除洗版旧文件 |
+
+> 说明：刻意**不使用** `tool.batch_mkdir`（其底层仅并发调用单目录接口，易突破 115 每秒 3 次限速）以及 `fs_rename_set_names` / `fs_rename_reset_names`（网页规则模拟接口，`fs_rename` 已够用）。
+
+命令行示例（`move` / `rename` / `delete` / `plan` **默认仅 dry-run 预览**，确认无误再加 `--apply` 执行）：
+
+```bash
+# 1. 一次建好多级目录并幂等获取 cid
+.venv/bin/python gd115.py batch mkdirs --path "待删除/xiban-test" --path "剧集/2026/新番"
+
+# 2. 批量移动到同一目标目录（默认先 fs_move_check_conflict 跳过同名冲突）
+.venv/bin/python gd115.py batch move --dst-path "待删除/洗版" --fids-file move_ids.txt --apply
+
+# 3. 跨目录全局攒批改名（每 1,000 个一次请求；JSON 支持 dict / [[fid,name]] / [{fid,old_name,new_name}]）
+.venv/bin/python gd115.py batch rename --map-file rename.json --apply
+
+# 4. 串行批量删除
+.venv/bin/python gd115.py batch delete --fids-file delete_ids.txt --apply
+
+# 5. 一键执行结构化批量计划（按 mkdirs -> renames -> moves -> deletes 顺序）
+.venv/bin/python gd115.py batch plan --file wash_plan.json          # 先离线预览
+.venv/bin/python gd115.py batch plan --file wash_plan.json --apply  # 确认后执行
+```
+
+Python 脚本中直接复用（例如读取 CD2 `dir_cache.sqlite` 里的 115 `file_id` 后直接调原生批量接口）：
+
+```python
+from pathlib import Path
+from gd115 import P115BatchOps, Pause, RateLimiter, load_client
+
+client = load_client(Path("~/.config/gdrive-115-rapid/cookies-115.txt").expanduser())
+ops = P115BatchOps(client, RateLimiter(3.0), Pause())
+
+cid = ops.ensure_dir("待删除/洗版")                                  # fs_makedirs_app + 缓存
+ops.batch_rename(pairs, old_names=old_map)                           # 全局每批 1000 个
+ops.batch_move(move_fids, dst_cid=cid, on_conflict="skip")           # 先查冲突再串行移动
+ops.batch_delete(delete_fids)                                        # 串行批量删除
+```
+
 ## 参数一览
 
 通用参数（`scan` / `run` / `report`）：
@@ -300,6 +349,7 @@ CSV -> ~/.local/state/gdrive-115-rapid/<文件夹ID>
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
 `html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`、`--update-tags`、`--extra-115-sha1`（可重复）、`--no-rapid-btn`。
+`batch` 参数：子命令 `mkdirs` / `move` / `rename` / `delete` / `plan`，共用 `--cookie`、`--rate`、`--json`（`move`/`rename`/`delete`/`plan` 默认 dry-run，加 `--apply` 才真正写入 115）。
 
 ## 限速与风控
 

@@ -9,6 +9,7 @@
           每完成一个即记录完整秒传/上传参数（SQLite + JSONL）
   report  打印统计，并导出 ok / uploaded / in_115 / not_instant / error / no_hash / skipped CSV
   html    给目录清单 HTML 更新 115 可秒标签与整体统计（--update-tags），并可选加“一键复制秒传参数”按钮
+  batch   115 原生批量操作（mkdirs / move / rename / delete / plan），带限速、串行锁、查重防覆盖与扩展名保护
 
 示例:
   gd115.py scan   --src "https://drive.google.com/drive/folders/<ID>"
@@ -16,6 +17,11 @@
   gd115.py run    --src "<ID>" --dst-path "测试/剧集" --auto-clean-below 2T --clean-root "测试"
   gd115.py report --src "<ID>"
   gd115.py html   --in 清单.html --out 清单.rapid.html --update-tags
+  gd115.py batch  mkdirs --path "待整理/2026/电影"
+  gd115.py batch  move   --dst-path "待删除/洗版" --fids-file ids.txt --apply
+  gd115.py batch  rename --map-file rename.json --apply
+  gd115.py batch  delete --fids-file del.txt --apply
+  gd115.py batch  plan   --file wash_plan.json --apply
 """
 from __future__ import annotations
 
@@ -40,9 +46,23 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashlib import sha1 as sha1_hash
 from pathlib import Path
 
+from batch115 import (
+    BatchConflictError,
+    BatchError,
+    BatchFatalError,
+    DEFAULT_DELETE_BATCH,
+    DEFAULT_MOVE_BATCH,
+    DEFAULT_RENAME_BATCH,
+    P115BatchOps,
+    VALID_CONFLICT_ACTIONS,
+    chunked,
+    load_ids_from_file,
+    parse_rename_entries,
+)
+
 warnings.filterwarnings("ignore")
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 APP = "gdrive-115-rapid"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -319,7 +339,7 @@ RISK_PAT = re.compile(r"频繁|过快|稍后|风控|too many|rate limit", re.I)
 LOGIN_PAT = re.compile(r"登录|login|cookie", re.I)
 
 
-class FatalError(Exception):
+class FatalError(BatchFatalError):
     """需要立即停止整个任务的错误（如 cookie 失效）。"""
 
 
@@ -358,11 +378,12 @@ def resp_brief(resp: dict) -> dict:
 
 def upload_small_one(client, limiter: RateLimiter, pause: Pause, reader,
                      path: str, size: int, sha1: str | None, pid: int, dst_path: str,
-                     max_bytes: int = 0) -> tuple[str, str, str | None, dict]:
+                     max_bytes: int = 0, batch_ops: P115BatchOps | None = None) -> tuple[str, str, str | None, dict]:
     """对元数据/字幕/海报等小文件直接下载并上传到 115（不走秒传 initupload 流程）。
 
-    通过本地 rclone serve http 读取完整内容后，调用 p115client.upload_file_sample 直传，
-    自动按 dirname 创建目录；返回 status="uploaded"（出错返回 "error"）。
+    通过本地 rclone serve http 读取完整内容后，调用 p115client.upload_file_sample 直传；
+    当传入 batch_ops 且支持 fs_makedirs_app 时，先通过缓存的 fs_makedirs_app 一次性解析/创建目录 cid，
+    避免每个小文件重复探测目录或触发 fs_dir_getid 405 拦截；返回 status="uploaded"（出错返回 "error"）。
     """
     if max_bytes > 0 and size > max_bytes:
         return "error", f"超过小文件直传上限 ({size} > {max_bytes})", None, {
@@ -379,12 +400,18 @@ def upload_small_one(client, limiter: RateLimiter, pause: Pause, reader,
     data = reader.read_all(path, max_bytes=max_bytes)
     t1 = time.monotonic()
 
+    upload_pid = pid
+    upload_dirname = dirname
+    if batch_ops is not None and dirname and hasattr(client, "fs_makedirs_app"):
+        upload_pid = batch_ops.ensure_dir(dirname, pid=pid)
+        upload_dirname = ""
+
     resp: dict = {}
     for attempt in range(3):
         pause.wait()
         limiter.wait()
         try:
-            resp = client.upload_file_sample(data, pid=pid, filename=name, dirname=dirname)
+            resp = client.upload_file_sample(data, pid=upload_pid, filename=name, dirname=upload_dirname)
             break
         except Exception:
             if attempt == 2:
@@ -564,7 +591,8 @@ class SpaceCleaner:
 
     def __init__(self, client_factory, limiter: RateLimiter, pause: Pause, dst_cid: int,
                  whitelist: set[str], min_remain_bytes: int,
-                 recycle_password: str = "", sleep=time.sleep, clock=time.time):
+                 recycle_password: str = "", sleep=time.sleep, clock=time.time,
+                 serial_lock: threading.Lock | None = None, on_cleaned=None):
         self.client_factory = client_factory
         self.limiter = limiter
         self.pause = pause
@@ -574,7 +602,8 @@ class SpaceCleaner:
         self.recycle_password = (recycle_password or "").strip()
         self.sleep = sleep
         self.clock = clock
-        self.lock = threading.Lock()
+        self.lock = serial_lock if serial_lock is not None else threading.Lock()
+        self.on_cleaned = on_cleaned
 
     def _call(self, fn, *args, **kwargs):
         self.pause.wait()
@@ -630,8 +659,13 @@ class SpaceCleaner:
                     del_ids.append(it["cid"])
                     del_names.add(it["n"])
             if del_ids:
-                resp = self._call(cli.fs_delete, del_ids) or {}
-                log(f"[space] 删除白名单测试目录 {sorted(del_names)} -> state={resp.get('state')} err={resp.get('error', '')}")
+                last_resp: dict = {}
+                for part in chunked(del_ids, DEFAULT_DELETE_BATCH):
+                    last_resp = self._call(cli.fs_delete, part) or {}
+                if self.on_cleaned:
+                    self.on_cleaned()
+                log(f"[space] 批量删除白名单测试目录 {sorted(del_names)} ({len(del_ids)} 项) "
+                    f"-> state={last_resp.get('state')} err={last_resp.get('error', '')}")
                 if wait_reclaim:
                     self.sleep(15)
             else:
@@ -796,8 +830,10 @@ def cmd_run(args) -> int:
         return 1
 
     limiter, pause = RateLimiter(args.rate), Pause()
+    batch_ops = P115BatchOps(client, limiter, pause, fatal_cls=FatalError)
+    small_batch_ops = batch_ops if hasattr(client, "fs_makedirs_app") else None
 
-    # 2. 可选自动清空间保护（小号测大库，所有调用走全局 limiter/pause，强制显式白名单）
+    # 2. 可选自动清空间保护（小号测大库，所有调用走全局 limiter/pause，强制显式白名单，与批量操作共用串行锁）
     min_remain = parse_size(getattr(args, "auto_clean_below", "0") or "0")
     clean_every = max(1, int(getattr(args, "clean_every", 500) or 500))
     cleaner: SpaceCleaner | None = None
@@ -808,7 +844,8 @@ def cmd_run(args) -> int:
             return 1
         try:
             r_pwd = load_recycle_password(getattr(args, "recycle_pass_file", "") or None)
-            cleaner = SpaceCleaner(lambda: load_client(cookie_path), limiter, pause, args.dst_cid, wl, min_remain, r_pwd)
+            cleaner = SpaceCleaner(lambda: load_client(cookie_path), limiter, pause, args.dst_cid, wl, min_remain,
+                                   r_pwd, serial_lock=batch_ops.serial_lock, on_cleaned=batch_ops.clear_dir_cache)
             cleaner.ensure_space("启动前检查")
         except FatalError as e:
             log(f"[run] {e}")
@@ -836,7 +873,8 @@ def cmd_run(args) -> int:
         try:
             if use_direct:
                 st, msg, pc, info = upload_small_one(client, limiter, pause, reader, path, size, h,
-                                                     args.dst_cid, args.dst_path, max_bytes=upload_small_max)
+                                                     args.dst_cid, args.dst_path, max_bytes=upload_small_max,
+                                                     batch_ops=small_batch_ops)
             else:
                 if not h:
                     return path, "no_hash", "无 SHA1，无法秒传", None, None
@@ -890,6 +928,8 @@ def cmd_run(args) -> int:
                 log(f"[space] 本批有 {len(hit_410_rows)} 个文件触发空间不足(410)，立即清理并重试…")
                 cleaner.clean(f"触发 code=410 ({len(hit_410_rows)} 个文件)")
                 client = load_client(cookie_path)
+                batch_ops.client = client
+                batch_ops.clear_dir_cache()
                 # 将 410 文件插回队头重试（最多重试一轮，防止死循环）
                 fresh_retry = [r for r in hit_410_rows if r[0] not in {x[0] for x in retry_410_queue}]
                 retry_410_queue.extend(fresh_retry)
@@ -1285,6 +1325,141 @@ def cmd_html(args) -> int:
         log(f"[html] 已输出 -> {out}")
     return 0
 
+# ---------------------------------------------------------------- batch (115 批量 API)
+
+
+def _collect_cli_ids(fids: list[str], fids_file: str) -> list[str]:
+    out = list(fids or [])
+    if fids_file:
+        out.extend(load_ids_from_file(Path(fids_file)))
+    return out
+
+
+def cmd_batch(args) -> int:
+    socket.setdefaulttimeout(DEFAULT_SOCKET_TIMEOUT)
+    action = args.batch_cmd
+    as_json = bool(getattr(args, "json_out", False))
+    dry_run = bool(getattr(args, "dry_run", False)) if action == "mkdirs" else (not bool(getattr(args, "apply", False)))
+
+    client = None
+    if not dry_run:
+        try:
+            client = load_client(Path(args.cookie))
+        except FatalError as e:
+            log(f"[batch] {e}")
+            return 1
+
+    ops = P115BatchOps(client, RateLimiter(args.rate), Pause(), fatal_cls=FatalError)
+    try:
+        if action == "mkdirs":
+            paths = list(args.path or [])
+            if args.paths_file:
+                for line in Path(args.paths_file).read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        paths.append(line)
+            if not paths:
+                log("[batch mkdirs] 请通过 --path 或 --paths-file 指定至少一个目录路径")
+                return 1
+            res = ops.ensure_dirs(paths, pid=args.pid, dry_run=dry_run)
+            if as_json:
+                print(json.dumps({"dry_run": dry_run, "pid": args.pid, "dirs": res}, ensure_ascii=False, indent=2))
+            else:
+                mode = "[DRY-RUN] " if dry_run else ""
+                for p_str, cid in res.items():
+                    log(f"[batch mkdirs] {mode}pid={args.pid} {p_str} -> cid={cid}")
+            return 0
+
+        if action == "move":
+            ids = _collect_cli_ids(args.fid, args.fids_file)
+            if not ids:
+                log("[batch move] 请通过 --fid 或 --fids-file 指定至少一个文件/目录 ID")
+                return 1
+            res = ops.batch_move(
+                ids,
+                dst_cid=args.dst_cid,
+                dst_path=args.dst_path,
+                base_pid=args.pid,
+                check_conflict=not args.no_check_conflict,
+                on_conflict=args.on_conflict,
+                verify_dst=not args.no_verify_dst,
+                chunk_size=args.chunk_size,
+                dry_run=dry_run,
+            )
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                mode = "[DRY-RUN] " if dry_run else ""
+                log(f"[batch move] {mode}target=(cid={res['dst_cid']}, path={res['dst_path']!r}) "
+                    f"requested={res['requested']} moved={res['moved']} "
+                    f"skipped_conflicts={len(res['skipped_conflicts'])} chunks={res['chunks']}")
+            return 0
+
+        if action == "rename":
+            pairs: list[tuple[str, str]] = []
+            old_names: dict[str, str] = {}
+            for item in args.pair or []:
+                if "=" not in item:
+                    log(f"[batch rename] --pair 格式应为 FID=NEW_NAME，收到：{item!r}")
+                    return 1
+                fid, new_name = item.split("=", 1)
+                pairs.append((fid.strip(), new_name))
+            if args.map_file:
+                raw = json.loads(Path(args.map_file).read_text(encoding="utf-8"))
+                file_pairs, file_olds = parse_rename_entries(raw)
+                pairs.extend(file_pairs)
+                old_names.update(file_olds)
+            if not pairs:
+                log("[batch rename] 请通过 --pair 或 --map-file 指定至少一个改名映射")
+                return 1
+            res = ops.batch_rename(
+                pairs,
+                chunk_size=args.chunk_size,
+                old_names=old_names or None,
+                allow_ext_change=args.allow_ext_change,
+                dry_run=dry_run,
+            )
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                mode = "[DRY-RUN] " if dry_run else ""
+                log(f"[batch rename] {mode}requested={res['requested']} renamed={res['renamed']} "
+                    f"unchanged={res['unchanged']} chunks={res['chunks']}")
+            return 0
+
+        if action == "delete":
+            ids = _collect_cli_ids(args.fid, args.fids_file)
+            if not ids:
+                log("[batch delete] 请通过 --fid 或 --fids-file 指定至少一个文件/目录 ID")
+                return 1
+            res = ops.batch_delete(ids, chunk_size=args.chunk_size, dry_run=dry_run)
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                mode = "[DRY-RUN] " if dry_run else ""
+                log(f"[batch delete] {mode}requested={res['requested']} deleted={res['deleted']} chunks={res['chunks']}")
+            return 0
+
+        if action == "plan":
+            plan_data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+            res = ops.execute_plan(plan_data, dry_run=dry_run)
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                mode = "[DRY-RUN] " if dry_run else ""
+                n_dirs = len(res["mkdirs"])
+                n_ren = (res["renames"] or {}).get("requested", 0)
+                n_mov = sum(m.get("requested", 0) for m in res["moves"])
+                n_del = (res["deletes"] or {}).get("requested", 0)
+                log(f"[batch plan] {mode}mkdirs={n_dirs} renames={n_ren} moves={n_mov} ({len(res['moves'])} 组) deletes={n_del}")
+            return 0
+
+        log(f"[batch] 未知子动作：{action}")
+        return 1
+    except (BatchConflictError, BatchError, FatalError, ValueError, OSError) as e:
+        log(f"[batch {action}] 失败：{e}")
+        return 1
+
 # ---------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1361,6 +1536,65 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-rapid-btn", action="store_true",
                    help="仅更新标签与统计，不注入每行的“秒”复制按钮")
     p.set_defaults(func=cmd_html)
+
+    pb = sub.add_parser("batch", help="115 原生批量操作（mkdirs / move / rename / delete / plan）")
+    bsub = pb.add_subparsers(dest="batch_cmd", required=True)
+
+    def batch_common(sp):
+        sp.add_argument("--cookie", default=str(DEFAULT_COOKIE),
+                        help=f"115 cookie 文件（默认 {DEFAULT_COOKIE}，可用环境变量 GD115_COOKIE）")
+        sp.add_argument("--rate", type=float, default=3.0,
+                        help=f"115 调用上限，次/秒（默认 3，最大 {MAX_RATE:g}）")
+        sp.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出结果")
+
+    bp = bsub.add_parser("mkdirs", help="通过 fs_makedirs_app 一次创建多级目录并幂等返回 cid（替代 fs_dir_getid）")
+    batch_common(bp)
+    bp.add_argument("--pid", type=int, default=0, help="基准父目录 cid（默认 0）")
+    bp.add_argument("--path", action="append", default=[], help="要创建的相对目录路径，可重复")
+    bp.add_argument("--paths-file", default="", help="目录路径列表文件（每行一条路径）")
+    bp.add_argument("--dry-run", action="store_true", help="仅预览路径，不调用 115")
+    bp.set_defaults(func=cmd_batch)
+
+    bp = bsub.add_parser("move", help="串行批量移动（单批最多 50,000，默认先 fs_move_check_conflict 防覆盖）")
+    batch_common(bp)
+    bp.add_argument("--pid", type=int, default=0, help="搭配 --dst-path 使用的基准父目录 cid（默认 0）")
+    bp.add_argument("--dst-cid", type=int, default=None, help="目标目录 cid（会先校验存在防悬空节点）")
+    bp.add_argument("--dst-path", default="", help="目标目录相对路径（先用 fs_makedirs_app 确保存在）")
+    bp.add_argument("--fid", action="append", default=[], help="要移动的文件/目录 ID，可重复")
+    bp.add_argument("--fids-file", default="", help="ID 列表文件（每行一个 ID 或 JSON 数组）")
+    bp.add_argument("--on-conflict", choices=VALID_CONFLICT_ACTIONS, default="skip",
+                    help="检测到同名冲突时的处理策略（默认 skip 跳过冲突项防覆盖）")
+    bp.add_argument("--no-check-conflict", action="store_true", help="跳过移动前 fs_move_check_conflict 检查")
+    bp.add_argument("--no-verify-dst", action="store_true", help="跳过 --dst-cid 存在性校验（慎用，不存在会造成悬空节点）")
+    bp.add_argument("--chunk-size", type=int, default=DEFAULT_MOVE_BATCH,
+                    help=f"每批移动数量（默认 {DEFAULT_MOVE_BATCH}，上限 50000）")
+    bp.add_argument("--apply", action="store_true", help="实际执行移动（默认仅 dry-run 预览）")
+    bp.set_defaults(func=cmd_batch)
+
+    bp = bsub.add_parser("rename", help="跨目录全局攒批改名（fs_rename，默认每批 1,000 个，带扩展名防截断保护）")
+    batch_common(bp)
+    bp.add_argument("--pair", action="append", default=[], help="改名条目 FID=NEW_NAME，可重复")
+    bp.add_argument("--map-file", default="", help="改名映射 JSON 文件（支持 dict / [[fid,name]] / [{fid,old_name,new_name}]）")
+    bp.add_argument("--allow-ext-change", action="store_true", help="允许变更扩展名（默认拒绝，防 115 截断）")
+    bp.add_argument("--chunk-size", type=int, default=DEFAULT_RENAME_BATCH,
+                    help=f"每批改名数量（默认 {DEFAULT_RENAME_BATCH}，上限 1000）")
+    bp.add_argument("--apply", action="store_true", help="实际执行改名（默认仅 dry-run 预览）")
+    bp.set_defaults(func=cmd_batch)
+
+    bp = bsub.add_parser("delete", help="串行批量删除（fs_delete，默认仅 dry-run 预览）")
+    batch_common(bp)
+    bp.add_argument("--fid", action="append", default=[], help="要删除的文件/目录 ID，可重复")
+    bp.add_argument("--fids-file", default="", help="ID 列表文件（每行一个 ID 或 JSON 数组）")
+    bp.add_argument("--chunk-size", type=int, default=DEFAULT_DELETE_BATCH,
+                    help=f"每批删除数量（默认 {DEFAULT_DELETE_BATCH}）")
+    bp.add_argument("--apply", action="store_true", help="实际执行删除（默认仅 dry-run 预览）")
+    bp.set_defaults(func=cmd_batch)
+
+    bp = bsub.add_parser("plan", help="按顺序执行 JSON 批量计划（mkdirs -> renames -> moves -> deletes）")
+    batch_common(bp)
+    bp.add_argument("--file", required=True, help="批量计划 JSON 文件路径")
+    bp.add_argument("--apply", action="store_true", help="实际执行计划（默认仅 dry-run 预览）")
+    bp.set_defaults(func=cmd_batch)
     return ap
 
 
@@ -1379,6 +1613,11 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error(f"--{opt.replace('_', '-')}：{e}")
         if parse_size(args.auto_clean_below) > 0 and not [w for w in args.clean_root if w.strip("/")]:
             ap.error("启用 --auto-clean-below 时必须显式指定至少一个 --clean-root 白名单目录")
+    if args.cmd == "batch":
+        if not 0 < args.rate <= MAX_RATE:
+            ap.error(f"--rate 必须在 (0, {MAX_RATE:g}] 之间")
+        if args.batch_cmd == "move" and args.dst_cid is None and not (args.dst_path or "").strip():
+            ap.error("batch move 必须指定 --dst-cid 或 --dst-path")
     if args.cmd in ("scan", "run") and not shutil.which("rclone"):
         ap.error("找不到 rclone，请先安装并加入 PATH")
     return args.func(args)

@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""115 批量文件操作封装（基于 p115client 0.0.9.7.8.3）。
+
+提供高效率且安全受控的 115 原生批量接口，替代逐个 FUSE/单文件 API 操作：
+- fs_makedirs_app: 一次调用建好整条多级路径，已存在时幂等返回原 cid（替代 fs_dir_getid，避开 405 拦截）
+- fs_move_check_conflict + fs_move: 移动前批量查重防覆盖，单批最多 50,000 个同目标目录移动，强制串行 + 目标 cid 校验防悬空节点
+- fs_rename: 跨目录全局攒批（默认每批 1,000 个）批量改名，带扩展名防截断校验
+- fs_delete: 强制串行批量删除（与移动/回收站操作共用串行互斥锁）
+
+显式不使用：
+- tool.batch_mkdir（只是并发调单目录创建，会突破 115 每秒 3 次限速）
+- fs_rename_set_names / fs_rename_reset_names（网页模拟接口，fs_rename 已足够）
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+RISK_PAT = re.compile(r"频繁|过快|稍后|风控|too many|rate limit", re.I)
+LOGIN_PAT = re.compile(r"登录|login|cookie", re.I)
+
+MAX_MKDIR_DEPTH = 25
+MAX_MOVE_BATCH = 50_000
+DEFAULT_MOVE_BATCH = 50_000
+DEFAULT_CONFLICT_BATCH = 5_000
+DEFAULT_RENAME_BATCH = 1_000
+MAX_RENAME_BATCH = 1_000
+DEFAULT_DELETE_BATCH = 5_000
+
+VALID_CONFLICT_ACTIONS = ("skip", "abort", "keep_both", "merge", "replace")
+NATIVE_CONFLICT_POLICIES = ("keep_both", "merge", "replace")
+
+
+class BatchError(RuntimeError):
+    """115 批量操作业务错误。"""
+
+
+class BatchFatalError(BatchError):
+    """需要立即停止任务的致命错误（如 cookie 失效 / 登录过期）。"""
+
+
+class BatchConflictError(BatchError):
+    """移动前检测到目标目录存在同名冲突且策略为 abort。"""
+
+    def __init__(self, message: str, conflict_fids: set[str] | None = None, conflict_items: list[dict] | None = None):
+        super().__init__(message)
+        self.conflict_fids = set(conflict_fids or ())
+        self.conflict_items = list(conflict_items or ())
+
+
+def normalize_115_path(path: str) -> str:
+    """规范化 115 相对路径：统一斜杠、去首尾斜杠、折叠重复斜杠。"""
+    cleaned = str(path or "").replace("\\", "/").strip()
+    parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+    return "/".join(parts)
+
+
+def dedupe_ids(fids: Iterable[int | str]) -> list[str]:
+    """保持顺序去重文件/目录 ID，过滤空值。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in fids:
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+def chunked(items: list[Any], size: int) -> Iterable[list[Any]]:
+    step = max(1, int(size))
+    for i in range(0, len(items), step):
+        yield items[i:i + step]
+
+
+def extract_file_ext(name: str) -> str:
+    """提取文件扩展名（含点号，如 '.mkv'）；隐藏文件如 '.gitignore' 或无点号返回空串。"""
+    base = str(name or "").strip()
+    if not base or "." not in base:
+        return ""
+    stem, _, ext = base.rpartition(".")
+    if not stem or not ext:
+        return ""
+    return f".{ext}"
+
+
+def extract_dir_cid(resp: Any) -> int | None:
+    """兼容提取 fs_makedirs_app / fs_mkdir 返回的目录 cid。"""
+    if not isinstance(resp, dict):
+        return None
+    for key in ("cid", "category_id", "file_id", "id"):
+        val = resp.get(key)
+        if val is not None and str(val).isdigit() and int(val) > 0:
+            return int(val)
+    data = resp.get("data")
+    if isinstance(data, dict):
+        for key in ("cid", "category_id", "file_id", "id"):
+            val = data.get(key)
+            if val is not None and str(val).isdigit() and int(val) > 0:
+                return int(val)
+    return None
+
+
+def parse_conflict_response(resp: Any) -> tuple[bool, set[str], list[dict]]:
+    """兼容解析 fs_move_check_conflict 的返回结构，提取冲突状态与冲突 fid 集合。"""
+    if not isinstance(resp, dict):
+        return False, set(), []
+
+    conflict_items: list[dict] = []
+    conflict_fids: set[str] = set()
+    explicit_flag = False
+
+    def ingest_items(seq: Any) -> None:
+        if not isinstance(seq, list):
+            return
+        for it in seq:
+            if isinstance(it, dict):
+                conflict_items.append(it)
+                for k in ("fid", "file_id", "move_fid", "src_fid", "id", "cid"):
+                    v = it.get(k)
+                    if v is not None and str(v).strip():
+                        conflict_fids.add(str(v).strip())
+                        break
+            elif it is not None and str(it).strip():
+                conflict_fids.add(str(it).strip())
+                conflict_items.append({"id": str(it).strip()})
+
+    data = resp.get("data")
+    if isinstance(data, list):
+        ingest_items(data)
+    elif isinstance(data, dict):
+        for flag_key in ("has_conflict", "is_conflict", "conflict", "exists"):
+            v = data.get(flag_key)
+            if isinstance(v, bool) and v:
+                explicit_flag = True
+            elif isinstance(v, int) and v > 0:
+                explicit_flag = True
+        for count_key in ("conflict_count", "count", "total"):
+            v = data.get(count_key)
+            if isinstance(v, int) and v > 0:
+                explicit_flag = True
+        for list_key in ("list", "conflicts", "conflict_list", "items", "files", "data"):
+            if isinstance(data.get(list_key), list):
+                ingest_items(data[list_key])
+        if not conflict_items and any(k in data for k in ("fid", "file_id", "move_fid")):
+            ingest_items([data])
+
+    for top_list in ("conflicts", "conflict_list", "list"):
+        if isinstance(resp.get(top_list), list):
+            ingest_items(resp[top_list])
+    for top_flag in ("has_conflict", "is_conflict"):
+        if resp.get(top_flag) is True:
+            explicit_flag = True
+
+    has_conflict = bool(conflict_items or conflict_fids or explicit_flag)
+    return has_conflict, conflict_fids, conflict_items
+
+
+class _NoopLimiter:
+    def wait(self) -> None:
+        return None
+
+
+class _NoopPause:
+    def wait(self) -> None:
+        return None
+
+    def hit(self, _seconds: float) -> None:
+        return None
+
+
+class P115BatchOps:
+    """115 批量 API 安全封装器。
+
+    - 所有 API 调用均过全局 limiter（<= 3~5 次/秒）与 pause（遇风控自动暂停 60s）
+    - fs_move / fs_delete 共用 serial_lock 强制串行（115 严禁并发移动或并发删除）
+    - fs_makedirs_app 带线程安全内存缓存，同目录仅调一次 115，幂等返回 cid
+    """
+
+    def __init__(
+        self,
+        client,
+        limiter=None,
+        pause=None,
+        *,
+        serial_lock: threading.Lock | None = None,
+        fatal_cls: type[Exception] = BatchFatalError,
+        retries: int = 3,
+        sleep=time.sleep,
+        risk_pause_seconds: float = 60.0,
+    ):
+        self.client = client
+        self.limiter = limiter if limiter is not None else _NoopLimiter()
+        self.pause = pause if pause is not None else _NoopPause()
+        self.serial_lock = serial_lock if serial_lock is not None else threading.Lock()
+        self.fatal_cls = fatal_cls
+        self.retries = max(1, int(retries))
+        self.sleep = sleep
+        self.risk_pause_seconds = risk_pause_seconds
+
+        self._dir_lock = threading.Lock()
+        self.dir_cache: dict[tuple[int, str], int] = {}
+        self._known_cids: set[int] = {0}
+
+    def clear_dir_cache(self) -> None:
+        """清空本地目录 cid 缓存（例如空间清理删除测试目录后调用，防止命中过期 cid）。"""
+        with self._dir_lock:
+            self.dir_cache.clear()
+            self._known_cids = {0}
+
+    def _call(self, op_name: str, fn, *args, **kwargs) -> dict:
+        last_err: Exception | None = None
+        for attempt in range(self.retries):
+            self.pause.wait()
+            self.limiter.wait()
+            try:
+                resp = fn(*args, **kwargs)
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                msg = str(e)
+                if LOGIN_PAT.search(msg):
+                    raise self.fatal_cls(f"115 登录失效 ({op_name}): {e}") from e
+                if RISK_PAT.search(msg):
+                    self.pause.hit(self.risk_pause_seconds)
+                if attempt + 1 >= self.retries:
+                    raise BatchError(f"115 调用失败 ({op_name}): {type(e).__name__}: {e}") from e
+                self.sleep(2 * (attempt + 1))
+                continue
+
+            if not isinstance(resp, dict):
+                return {"state": True, "raw": resp}
+
+            err_txt = str(resp.get("error") or resp.get("message") or resp.get("statusmsg") or "")
+            errno = resp.get("errno") or resp.get("errNo") or resp.get("statuscode") or resp.get("code")
+            if LOGIN_PAT.search(err_txt) or str(errno) in ("99", "990001"):
+                raise self.fatal_cls(f"115 登录失效 ({op_name}): errno={errno} {err_txt}".strip())
+
+            is_risk = bool(RISK_PAT.search(err_txt) or str(errno) == "405")
+            if is_risk:
+                self.pause.hit(self.risk_pause_seconds)
+                if attempt + 1 < self.retries:
+                    continue
+                raise BatchError(f"115 触发风控/限流 ({op_name}): errno={errno} {err_txt}".strip())
+
+            if resp.get("state") is False:
+                raise BatchError(f"115 接口返回失败 ({op_name}): errno={errno} {err_txt}".strip())
+
+            return resp
+
+        raise BatchError(f"115 调用失败 ({op_name}): {last_err}")
+
+    # ---------------------------------------------------------------- 1. 建多级目录 / 查目录 ID
+
+    def ensure_dir(self, path: str, pid: int | str = 0, *, app: str = "chrome") -> int:
+        """通过 fs_makedirs_app 一次创建整条多级目录（已存在时幂等返回原 cid）。
+
+        替代 fs_dir_getid：每个目录少 1 次调用，且避开网页端 405 拦截；
+        结果缓存到 dir_cache[(pid, norm_path)]，同路径重复调用 0 API 开销。
+        """
+        base_pid = int(pid)
+        norm = normalize_115_path(path)
+        if not norm:
+            return base_pid
+        parts = norm.split("/")
+        if len(parts) > MAX_MKDIR_DEPTH:
+            raise ValueError(f"115 目录层级超过上限 {MAX_MKDIR_DEPTH} 级：{norm!r}")
+
+        cache_key = (base_pid, norm)
+        with self._dir_lock:
+            cached = self.dir_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+            if not hasattr(self.client, "fs_makedirs_app"):
+                raise BatchError("当前 p115client 实例不支持 fs_makedirs_app，请确认版本为 p115client>=0.0.9.7.8.3")
+
+            resp = self._call("fs_makedirs_app", self.client.fs_makedirs_app, norm, pid=base_pid, app=app)
+            cid = extract_dir_cid(resp)
+            if cid is None:
+                raise BatchError(f"fs_makedirs_app 未返回有效 cid (path={norm!r}, pid={base_pid}): {resp}")
+            self.dir_cache[cache_key] = cid
+            self._known_cids.add(cid)
+            return cid
+
+    def ensure_dirs(
+        self,
+        paths: Iterable[str],
+        pid: int | str = 0,
+        *,
+        app: str = "chrome",
+        dry_run: bool = False,
+    ) -> dict[str, int | None]:
+        """串行、受限速地批量确保多条目录路径存在（严禁使用并发 tool.batch_mkdir）。"""
+        base_pid = int(pid)
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in paths:
+            norm = normalize_115_path(raw)
+            if norm and norm not in seen:
+                seen.add(norm)
+                ordered.append(norm)
+
+        result: dict[str, int | None] = {}
+        for norm in ordered:
+            if dry_run:
+                result[norm] = self.dir_cache.get((base_pid, norm))
+            else:
+                result[norm] = self.ensure_dir(norm, pid=base_pid, app=app)
+        return result
+
+    def verify_dir_exists(self, cid: int | str) -> int:
+        """校验目标目录 cid 真实存在，防止 fs_move 产生悬空节点。"""
+        target_cid = int(cid)
+        if target_cid < 0:
+            raise ValueError(f"非法目录 ID：{cid}")
+        if target_cid in self._known_cids:
+            return target_cid
+        if not hasattr(self.client, "fs_files"):
+            return target_cid
+        resp = self._call("fs_files(verify_dst)", self.client.fs_files, {"cid": target_cid, "limit": 1})
+        if resp.get("state") is False:
+            raise BatchError(f"目标目录 cid={target_cid} 不存在或不可访问，拒绝移动以防产生悬空节点")
+        self._known_cids.add(target_cid)
+        return target_cid
+
+    # ---------------------------------------------------------------- 2. 移动前查冲突 + 批量移动
+
+    def check_move_conflicts(
+        self,
+        fids: Iterable[int | str],
+        dst_cid: int | str,
+        *,
+        chunk_size: int = DEFAULT_CONFLICT_BATCH,
+    ) -> dict[str, Any]:
+        """调用 fs_move_check_conflict 检查目标目录是否存在同名冲突（替代列目录查重）。"""
+        ids = dedupe_ids(fids)
+        target_cid = int(dst_cid)
+        if not ids:
+            return {"has_conflict": False, "conflict_fids": set(), "conflict_items": [], "chunks": 0}
+        if not hasattr(self.client, "fs_move_check_conflict"):
+            raise BatchError("当前 p115client 实例不支持 fs_move_check_conflict")
+
+        all_fids: set[str] = set()
+        all_items: list[dict] = []
+        has_any = False
+        n_chunks = 0
+        for part in chunked(ids, min(max(1, int(chunk_size)), MAX_MOVE_BATCH)):
+            n_chunks += 1
+            resp = self._call("fs_move_check_conflict", self.client.fs_move_check_conflict, part, pid=target_cid)
+            has_c, c_fids, c_items = parse_conflict_response(resp)
+            if has_c:
+                has_any = True
+            all_fids.update(c_fids)
+            all_items.extend(c_items)
+
+        return {
+            "has_conflict": has_any,
+            "conflict_fids": all_fids,
+            "conflict_items": all_items,
+            "chunks": n_chunks,
+        }
+
+    def batch_move(
+        self,
+        fids: Iterable[int | str],
+        *,
+        dst_cid: int | str | None = None,
+        dst_path: str | None = None,
+        base_pid: int | str = 0,
+        check_conflict: bool = True,
+        on_conflict: str = "skip",
+        verify_dst: bool = True,
+        chunk_size: int = DEFAULT_MOVE_BATCH,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """批量移动文件/目录到同一个目标目录（单批最多 50,000 个，严格串行）。
+
+        安全保护：
+        1. 优先用 fs_makedirs_app 确保 dst_path 存在，或校验 dst_cid 存在，杜绝悬空节点；
+        2. 默认先调用 fs_move_check_conflict 检查同名冲突，避免 115 默认覆盖同名文件；
+        3. 全程持有 serial_lock，绝不与其它移动/删除操作并发执行。
+        """
+        if on_conflict not in VALID_CONFLICT_ACTIONS:
+            raise ValueError(f"on_conflict 必须是 {VALID_CONFLICT_ACTIONS} 之一，收到: {on_conflict!r}")
+        if dst_cid is None and not normalize_115_path(dst_path or ""):
+            raise ValueError("batch_move 必须指定 dst_cid 或 dst_path")
+
+        ids = dedupe_ids(fids)
+        step = min(max(1, int(chunk_size)), MAX_MOVE_BATCH)
+        norm_dst = normalize_115_path(dst_path or "")
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "dst_cid": int(dst_cid) if dst_cid is not None else self.dir_cache.get((int(base_pid), norm_dst)),
+                "dst_path": norm_dst,
+                "requested": len(ids),
+                "moved": 0,
+                "skipped_conflicts": [],
+                "conflict_items": [],
+                "chunks": (len(ids) + step - 1) // step if ids else 0,
+            }
+
+        if not ids:
+            target_cid = self.ensure_dir(norm_dst, pid=base_pid) if norm_dst else int(dst_cid)  # type: ignore[arg-type]
+            return {
+                "dry_run": False,
+                "dst_cid": target_cid,
+                "dst_path": norm_dst,
+                "requested": 0,
+                "moved": 0,
+                "skipped_conflicts": [],
+                "conflict_items": [],
+                "chunks": 0,
+            }
+
+        with self.serial_lock:
+            if norm_dst:
+                target_cid = self.ensure_dir(norm_dst, pid=base_pid)
+            else:
+                target_cid = int(dst_cid)  # type: ignore[arg-type]
+                if verify_dst:
+                    target_cid = self.verify_dir_exists(target_cid)
+
+            moved_count = 0
+            skipped_conflicts: list[str] = []
+            conflict_items: list[dict] = []
+            executed_chunks = 0
+
+            for part in chunked(ids, step):
+                to_move = list(part)
+                policy_json: str | None = None
+
+                if check_conflict:
+                    chk = self.check_move_conflicts(part, target_cid)
+                    if chk["has_conflict"]:
+                        conflict_items.extend(chk["conflict_items"])
+                        c_fids: set[str] = chk["conflict_fids"]
+                        if on_conflict == "abort":
+                            raise BatchConflictError(
+                                f"移动目标 cid={target_cid} 存在同名冲突 ({len(c_fids) or len(chk['conflict_items'])} 项)，已中止",
+                                conflict_fids=c_fids,
+                                conflict_items=chk["conflict_items"],
+                            )
+                        if on_conflict == "skip":
+                            if c_fids:
+                                skipped_conflicts.extend([fid for fid in part if fid in c_fids])
+                                to_move = [fid for fid in part if fid not in c_fids]
+                            else:
+                                # 115 返回了有冲突但未返回逐项 fid：宁可跳过整批也不盲目覆盖
+                                skipped_conflicts.extend(part)
+                                to_move = []
+                        elif on_conflict in NATIVE_CONFLICT_POLICIES:
+                            targets = sorted(c_fids) if c_fids else part
+                            policy_json = json.dumps(
+                                {fid: {"action": on_conflict} for fid in targets},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+
+                if not to_move:
+                    continue
+
+                executed_chunks += 1
+                if policy_json is not None:
+                    payload: dict[str, Any] = {f"fid[{i}]": fid for i, fid in enumerate(to_move)}
+                    payload["pid"] = target_cid
+                    payload["conflict_policy"] = policy_json
+                    self._call("fs_move", self.client.fs_move, payload)
+                else:
+                    self._call("fs_move", self.client.fs_move, to_move, pid=target_cid)
+                moved_count += len(to_move)
+
+        return {
+            "dry_run": False,
+            "dst_cid": target_cid,
+            "dst_path": norm_dst,
+            "requested": len(ids),
+            "moved": moved_count,
+            "skipped_conflicts": skipped_conflicts,
+            "conflict_items": conflict_items,
+            "chunks": executed_chunks,
+        }
+
+    def batch_move_groups(
+        self,
+        groups: Mapping[str | int, Iterable[int | str]],
+        *,
+        base_pid: int | str = 0,
+        check_conflict: bool = True,
+        on_conflict: str = "skip",
+        chunk_size: int = DEFAULT_MOVE_BATCH,
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        """按目标目录分组串行批量移动（支持目标是目录路径 str 或目录 cid int）。"""
+        results: list[dict[str, Any]] = []
+        for dst, fids in groups.items():
+            if isinstance(dst, int):
+                res = self.batch_move(
+                    fids,
+                    dst_cid=dst,
+                    check_conflict=check_conflict,
+                    on_conflict=on_conflict,
+                    chunk_size=chunk_size,
+                    dry_run=dry_run,
+                )
+            else:
+                res = self.batch_move(
+                    fids,
+                    dst_path=str(dst),
+                    base_pid=base_pid,
+                    check_conflict=check_conflict,
+                    on_conflict=on_conflict,
+                    chunk_size=chunk_size,
+                    dry_run=dry_run,
+                )
+            results.append(res)
+        return results
+
+    # ---------------------------------------------------------------- 3. 跨目录全局攒批改名
+
+    def batch_rename(
+        self,
+        pairs: Mapping[int | str, str] | Iterable[tuple[int | str, str]],
+        *,
+        chunk_size: int = DEFAULT_RENAME_BATCH,
+        old_names: Mapping[int | str, str] | None = None,
+        allow_ext_change: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """通过 fs_rename 跨目录全局攒批重命名（默认每批 1,000 个）。
+
+        安全保护：
+        - 校验新名称必须是纯文件名（不含斜杠）且非空；
+        - 若提供 old_names 且原名带扩展名，则强制保留扩展名（防止 115 截断最后一个点号后的内容）；
+        - 新旧名称一致的自动跳过，不浪费 API 次数。
+        """
+        raw_items = list(pairs.items()) if isinstance(pairs, Mapping) else list(pairs)
+        old_map = {str(k).strip(): str(v) for k, v in (old_names or {}).items()}
+
+        # 去重（同一 fid 多次出现取最后一次）并校验
+        dedup_map: dict[str, str] = {}
+        unchanged = 0
+        for raw_fid, raw_name in raw_items:
+            fid = str(raw_fid).strip()
+            new_name = str(raw_name)
+            if not fid:
+                raise ValueError("批量改名存在空 fid")
+            if not new_name or not new_name.strip():
+                raise ValueError(f"批量改名新名称不能为空: fid={fid}")
+            if "/" in new_name or "\\" in new_name:
+                raise ValueError(f"批量改名只接受文件名（不能含路径斜杠）: fid={fid} new_name={new_name!r}")
+
+            if fid in old_map:
+                old_name = old_map[fid]
+                if old_name == new_name:
+                    unchanged += 1
+                    continue
+                old_ext = extract_file_ext(old_name)
+                new_ext = extract_file_ext(new_name)
+                if old_ext and not allow_ext_change:
+                    if not new_ext:
+                        raise ValueError(
+                            f"115 批量改名必须带上扩展名，否则会截断最后一个点号后的内容："
+                            f"fid={fid} {old_name!r} -> {new_name!r}"
+                        )
+                    if new_ext.lower() != old_ext.lower():
+                        raise ValueError(
+                            f"115 批量改名不支持变更扩展名 ({old_ext} -> {new_ext})："
+                            f"fid={fid} {old_name!r} -> {new_name!r}"
+                        )
+
+            dedup_map[fid] = new_name
+
+        clean_pairs = list(dedup_map.items())
+        step = min(max(1, int(chunk_size)), MAX_RENAME_BATCH)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "requested": len(clean_pairs),
+                "renamed": 0,
+                "unchanged": unchanged,
+                "chunks": (len(clean_pairs) + step - 1) // step if clean_pairs else 0,
+            }
+
+        renamed = 0
+        executed_chunks = 0
+        for part in chunked(clean_pairs, step):
+            executed_chunks += 1
+            self._call("fs_rename", self.client.fs_rename, part)
+            renamed += len(part)
+
+        return {
+            "dry_run": False,
+            "requested": len(clean_pairs),
+            "renamed": renamed,
+            "unchanged": unchanged,
+            "chunks": executed_chunks,
+        }
+
+    # ---------------------------------------------------------------- 4. 串行批量删除
+
+    def batch_delete(
+        self,
+        fids: Iterable[int | str],
+        *,
+        chunk_size: int = DEFAULT_DELETE_BATCH,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """通过 fs_delete 批量删除文件/目录（严格串行，与移动/回收站互斥）。"""
+        ids = dedupe_ids(fids)
+        step = max(1, int(chunk_size))
+        if dry_run:
+            return {
+                "dry_run": True,
+                "requested": len(ids),
+                "deleted": 0,
+                "chunks": (len(ids) + step - 1) // step if ids else 0,
+            }
+        if not ids:
+            return {"dry_run": False, "requested": 0, "deleted": 0, "chunks": 0}
+
+        deleted = 0
+        executed_chunks = 0
+        with self.serial_lock:
+            for part in chunked(ids, step):
+                executed_chunks += 1
+                self._call("fs_delete", self.client.fs_delete, part)
+                deleted += len(part)
+
+        return {
+            "dry_run": False,
+            "requested": len(ids),
+            "deleted": deleted,
+            "chunks": executed_chunks,
+        }
+
+    # ---------------------------------------------------------------- 5. 批量计划执行（供洗版/整理脚本直接复用）
+
+    def execute_plan(self, plan: Mapping[str, Any], *, dry_run: bool = True) -> dict[str, Any]:
+        """按安全顺序执行结构化批量计划：mkdirs -> renames -> moves -> deletes。
+
+        plan JSON 结构示例：
+        {
+          "base_pid": 0,
+          "mkdirs": ["电影/2026", "剧集/新番"],
+          "renames": [{"fid": "123", "old_name": "a.mkv", "new_name": "b.mkv"}],
+          "moves": [{"dst_path": "待删除/洗版", "fids": ["456", "789"], "on_conflict": "skip"}],
+          "deletes": ["111", "222"]
+        }
+        """
+        base_pid = int(plan.get("base_pid") or 0)
+        summary: dict[str, Any] = {"dry_run": dry_run, "mkdirs": {}, "renames": None, "moves": [], "deletes": None}
+
+        mkdirs = plan.get("mkdirs") or []
+        if mkdirs:
+            summary["mkdirs"] = self.ensure_dirs(mkdirs, pid=base_pid, dry_run=dry_run)
+
+        renames = plan.get("renames") or []
+        if renames:
+            pairs, old_names = parse_rename_entries(renames)
+            summary["renames"] = self.batch_rename(pairs, old_names=old_names, dry_run=dry_run)
+
+        moves = plan.get("moves") or []
+        for mv in moves:
+            if not isinstance(mv, Mapping):
+                raise ValueError(f"moves 条目必须是对象：{mv!r}")
+            summary["moves"].append(
+                self.batch_move(
+                    mv.get("fids") or [],
+                    dst_cid=mv.get("dst_cid"),
+                    dst_path=mv.get("dst_path"),
+                    base_pid=int(mv.get("base_pid", base_pid)),
+                    check_conflict=bool(mv.get("check_conflict", True)),
+                    on_conflict=str(mv.get("on_conflict") or "skip"),
+                    chunk_size=int(mv.get("chunk_size") or DEFAULT_MOVE_BATCH),
+                    dry_run=dry_run,
+                )
+            )
+
+        deletes = plan.get("deletes") or []
+        if deletes:
+            summary["deletes"] = self.batch_delete(deletes, dry_run=dry_run)
+
+        return summary
+
+
+def load_ids_from_file(path: Path) -> list[str]:
+    """从文本文件（每行一个 ID，忽略 # 注释）或 JSON 数组/对象中读取 ID 列表。"""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text[0] in ("[", "{"):
+        raw = json.loads(text)
+        if isinstance(raw, list):
+            return dedupe_ids(raw)
+        if isinstance(raw, dict):
+            for k in ("fids", "ids", "deletes", "cids"):
+                if isinstance(raw.get(k), list):
+                    return dedupe_ids(raw[k])
+        raise ValueError(f"无法从 JSON 文件提取 ID 列表：{path}")
+    ids: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        ids.append(line.split()[0])
+    return dedupe_ids(ids)
+
+
+def parse_rename_entries(raw: Any) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """解析改名映射：支持 {fid: new_name}、[[fid, new_name], ...]、[{"fid": ..., "new_name": ..., "old_name": ...}]。"""
+    pairs: list[tuple[str, str]] = []
+    old_names: dict[str, str] = {}
+    if isinstance(raw, Mapping):
+        for fid, new_name in raw.items():
+            pairs.append((str(fid).strip(), str(new_name)))
+        return pairs, old_names
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, Mapping):
+                fid = str(item.get("fid") or item.get("id") or "").strip()
+                new_name = str(item.get("new_name") or item.get("name") or "")
+                pairs.append((fid, new_name))
+                if item.get("old_name") is not None:
+                    old_names[fid] = str(item["old_name"])
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                fid = str(item[0]).strip()
+                pairs.append((fid, str(item[1])))
+                if len(item) >= 3 and item[2] is not None:
+                    old_names[fid] = str(item[2])
+            else:
+                raise ValueError(f"无法解析改名条目：{item!r}")
+        return pairs, old_names
+    raise ValueError(f"改名映射格式不支持：{type(raw).__name__}")

@@ -574,10 +574,183 @@ function actButtonsHtml(relPath, sha1, stopProp) {
             self.assertIn("115可秒 66.7%", meta["cards"][0]["meta"])
 
 
+class BatchOpsTest(unittest.TestCase):
+    class FakeBatchClient:
+        def __init__(self, conflict_fids=None, valid_cids=None):
+            self.conflict_fids = set(conflict_fids or ())
+            self.valid_cids = set(valid_cids or {0})
+            self.mkdir_calls = []
+            self.conflict_calls = []
+            self.move_calls = []
+            self.rename_calls = []
+            self.delete_calls = []
+            self.sample_calls = []
+            self.verify_calls = []
+            self._next_cid = 5000
+            self._path_cids = {}
+
+        def fs_makedirs_app(self, path, pid=0, app="chrome"):
+            self.mkdir_calls.append((path, pid, app))
+            key = (int(pid), path)
+            if key not in self._path_cids:
+                self._next_cid += 1
+                self._path_cids[key] = self._next_cid
+                self.valid_cids.add(self._next_cid)
+            cid = self._path_cids[key]
+            # 交替测试不同 115 返回字段格式
+            if len(self.mkdir_calls) % 2 == 1:
+                return {"state": True, "cid": cid}
+            return {"state": True, "data": {"category_id": cid}}
+
+        def fs_files(self, payload):
+            cid = int(payload["cid"])
+            self.verify_calls.append(cid)
+            if cid not in self.valid_cids:
+                return {"state": False, "error": "目录不存在"}
+            return {"state": True, "data": []}
+
+        def fs_move_check_conflict(self, fids, pid=0):
+            ids = list(fids)
+            self.conflict_calls.append((ids, int(pid)))
+            hits = [{"fid": fid, "file_name": f"f_{fid}.mkv"} for fid in ids if str(fid) in self.conflict_fids]
+            return {"state": True, "data": hits}
+
+        def fs_move(self, payload, pid=0):
+            self.move_calls.append((payload, pid))
+            return {"state": True}
+
+        def fs_rename(self, pairs):
+            self.rename_calls.append(list(pairs))
+            return {"state": True}
+
+        def fs_delete(self, fids):
+            self.delete_calls.append(list(fids))
+            return {"state": True}
+
+        def upload_file_sample(self, file, pid=0, filename="", dirname=""):
+            self.sample_calls.append({"data": file, "pid": pid, "filename": filename, "dirname": dirname})
+            return {"state": True, "data": {"pickcode": "pc_small"}}
+
+    def test_ensure_dir_idempotent_and_cached(self):
+        cli = self.FakeBatchClient()
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        cid1 = ops.ensure_dir("/待删除//xiban-test/", pid=0)
+        cid2 = ops.ensure_dir("待删除/xiban-test", pid=0)
+        self.assertEqual(cid1, cid2)
+        self.assertEqual(len(cli.mkdir_calls), 1)  # 命中缓存，不重复调 115
+        self.assertEqual(ops.ensure_dir("", pid=77), 77)
+        with self.assertRaises(ValueError):
+            ops.ensure_dir("/".join(f"d{i}" for i in range(26)))
+
+    def test_upload_small_uses_batch_ops_dir_cache(self):
+        cli = self.FakeBatchClient()
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        reader = FakeReader(b"subtitle")
+        st1, _, _, _ = gd115.upload_small_one(
+            cli, fast_limiter(), gd115.Pause(), reader, "Show/S01/a.srt", 8, None, 10, "dst", max_bytes=1024, batch_ops=ops
+        )
+        st2, _, _, _ = gd115.upload_small_one(
+            cli, fast_limiter(), gd115.Pause(), reader, "Show/S01/b.nfo", 8, None, 10, "dst", max_bytes=1024, batch_ops=ops
+        )
+        self.assertEqual((st1, st2), ("uploaded", "uploaded"))
+        self.assertEqual(len(cli.mkdir_calls), 1)
+        self.assertEqual(cli.mkdir_calls[0], ("dst/Show/S01", 10, "chrome"))
+        cid = cli.sample_calls[0]["pid"]
+        self.assertEqual(cli.sample_calls[0]["dirname"], "")
+        self.assertEqual(cli.sample_calls[1]["pid"], cid)
+        self.assertEqual(cli.sample_calls[1]["dirname"], "")
+
+    def test_batch_move_checks_conflict_and_skips_by_default(self):
+        cli = self.FakeBatchClient(conflict_fids={"2"})
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        res = ops.batch_move(["1", "2", "3", "2"], dst_path="待删除/洗版")
+        self.assertEqual(res["requested"], 3)
+        self.assertEqual(res["moved"], 2)
+        self.assertEqual(res["skipped_conflicts"], ["2"])
+        self.assertEqual(len(cli.mkdir_calls), 1)
+        self.assertEqual(len(cli.conflict_calls), 1)
+        self.assertEqual(cli.move_calls, [(["1", "3"], res["dst_cid"])])
+
+    def test_batch_move_conflict_abort_and_policy(self):
+        cli = self.FakeBatchClient(conflict_fids={"2"}, valid_cids={99})
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        with self.assertRaises(gd115.BatchConflictError):
+            ops.batch_move(["1", "2"], dst_cid=99, on_conflict="abort")
+        self.assertEqual(cli.move_calls, [])
+
+        res = ops.batch_move(["1", "2"], dst_cid=99, on_conflict="keep_both")
+        self.assertEqual(res["moved"], 2)
+        payload, _ = cli.move_calls[0]
+        self.assertEqual(payload["pid"], 99)
+        self.assertEqual(json.loads(payload["conflict_policy"]), {"2": {"action": "keep_both"}})
+
+    def test_batch_move_rejects_nonexistent_dst_cid(self):
+        cli = self.FakeBatchClient(valid_cids={0})
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        with self.assertRaises(gd115.BatchError):
+            ops.batch_move(["1"], dst_cid=99999)
+        self.assertEqual(cli.move_calls, [])
+
+    def test_batch_rename_global_chunking_and_ext_guard(self):
+        cli = self.FakeBatchClient()
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        pairs = [(str(i), f"Movie.{i}.1080p.mkv") for i in range(2050)]
+        old_names = {str(i): f"Old.{i}.mkv" for i in range(2050)}
+        old_names["0"] = "Movie.0.1080p.mkv"  # 同名跳过
+        res = ops.batch_rename(pairs, old_names=old_names)
+        self.assertEqual(res["unchanged"], 1)
+        self.assertEqual(res["renamed"], 2049)
+        self.assertEqual(res["chunks"], 3)
+        self.assertEqual([len(c) for c in cli.rename_calls], [1000, 1000, 49])
+
+        # 去掉扩展名会被拦截（防止 115 截断最后一个点号后的内容）
+        with self.assertRaises(ValueError):
+            ops.batch_rename([("1", "Movie.2024.1080p")], old_names={"1": "Movie.2024.1080p.mkv"})
+
+    def test_batch_delete_chunking_and_dedupe(self):
+        cli = self.FakeBatchClient()
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        res = ops.batch_delete(["1", "2", "3", "2", "4", "5"], chunk_size=2)
+        self.assertEqual(res["deleted"], 5)
+        self.assertEqual(res["chunks"], 3)
+        self.assertEqual(cli.delete_calls, [["1", "2"], ["3", "4"], ["5"]])
+
+    def test_execute_plan_and_cli_offline_dry_run(self):
+        plan = {
+            "base_pid": 0,
+            "mkdirs": ["待删除/洗版"],
+            "renames": [{"fid": "10", "old_name": "a.mkv", "new_name": "b.mkv"}],
+            "moves": [{"dst_path": "待删除/洗版", "fids": ["11", "12"]}],
+            "deletes": ["13"],
+        }
+        cli = self.FakeBatchClient()
+        ops = gd115.P115BatchOps(cli, fast_limiter(), gd115.Pause(), sleep=lambda _: None)
+        res = ops.execute_plan(plan, dry_run=False)
+        self.assertIn("待删除/洗版", res["mkdirs"])
+        self.assertEqual(res["renames"]["renamed"], 1)
+        self.assertEqual(res["moves"][0]["moved"], 2)
+        self.assertEqual(res["deletes"]["deleted"], 1)
+        # mkdirs 已缓存，moves 不再重复调 fs_makedirs_app
+        self.assertEqual(len(cli.mkdir_calls), 1)
+
+        with tempfile.TemporaryDirectory() as d:
+            pf = Path(d, "plan.json")
+            pf.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            # 默认 dry-run 不需要 115 cookie 也能离线预览
+            rc = gd115.main(["batch", "plan", "--file", str(pf)])
+            self.assertEqual(rc, 0)
+
+
 class CliTest(unittest.TestCase):
     def test_rate_cap(self):
         with self.assertRaises(SystemExit):
             gd115.main(["run", "--src", "x", "--rate", "6"])
+
+    def test_batch_rate_cap_and_move_dst_required(self):
+        with self.assertRaises(SystemExit):
+            gd115.main(["batch", "delete", "--fid", "1", "--rate", "6"])
+        with self.assertRaises(SystemExit):
+            gd115.main(["batch", "move", "--fid", "1"])
 
     def test_bad_skip_below(self):
         with self.assertRaises(SystemExit):
