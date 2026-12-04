@@ -50,6 +50,7 @@ from batch115 import (
     BatchConflictError,
     BatchError,
     BatchFatalError,
+    CookieReloginManager,
     DEFAULT_DELETE_BATCH,
     DEFAULT_MOVE_BATCH,
     DEFAULT_RENAME_BATCH,
@@ -57,17 +58,20 @@ from batch115 import (
     VALID_CONFLICT_ACTIONS,
     chunked,
     load_ids_from_file,
+    parse_cookie_meta,
     parse_rename_entries,
+    write_cookie_atomic,
 )
 
 warnings.filterwarnings("ignore")
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 APP = "gdrive-115-rapid"
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 XDG_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 DEFAULT_COOKIE = Path(os.environ.get("GD115_COOKIE") or XDG_CONFIG / APP / "cookies-115.txt")
+DEFAULT_AUTH_COOKIE = os.environ.get("GD115_AUTH_COOKIE", "").strip()
 DEFAULT_STATE_DIR = Path(os.environ.get("GD115_STATE_DIR") or XDG_STATE / APP)
 MAX_RATE = 5.0
 DEFAULT_SOCKET_TIMEOUT = 30.0
@@ -343,18 +347,52 @@ class FatalError(BatchFatalError):
     """需要立即停止整个任务的错误（如 cookie 失效）。"""
 
 
-def load_client(cookie_file: Path):
+def build_relogin_manager(
+    work_cookie: Path,
+    auth_cookie: str | Path | None,
+    relogin_app: str = "",
+    *,
+    limiter: RateLimiter | None = None,
+    pause: Pause | None = None,
+) -> CookieReloginManager | None:
+    auth_str = str(auth_cookie or "").strip()
+    if not auth_str:
+        return None
+    return CookieReloginManager(
+        work_cookie_path=Path(work_cookie),
+        auth_cookie_path=Path(auth_str),
+        target_app=relogin_app,
+        limiter=limiter,
+        pause=pause,
+        fatal_cls=FatalError,
+        logger=log,
+    )
+
+
+def load_client(cookie_file: Path, *, relogin_mgr: CookieReloginManager | None = None):
     try:
         from p115client import P115Client
     except ImportError as e:
         raise FatalError("未安装 p115client：请在 Python 3.12+ 的虚拟环境中执行 pip install -r requirements.txt") from e
 
     if not cookie_file.exists():
+        if relogin_mgr is not None:
+            client, _ = relogin_mgr.relogin(None, reason=f"工作 cookie 文件不存在: {cookie_file}")
+            return client
         raise FatalError(f"找不到 cookie 文件 {cookie_file}，先运行 login115.py 扫码登录")
-    client = P115Client(cookie_file.read_text().strip())
+    cookie_str = cookie_file.read_text(encoding="utf-8").strip()
+    if not cookie_str:
+        if relogin_mgr is not None:
+            client, _ = relogin_mgr.relogin(None, reason=f"工作 cookie 文件为空: {cookie_file}")
+            return client
+        raise FatalError(f"cookie 文件为空：{cookie_file}")
+    client = P115Client(cookie_str)
     try:
         _ = client.user_id, client.user_key  # 预取上传所需 userid/userkey（1 次 115 调用）
     except Exception as e:  # noqa: BLE001
+        if relogin_mgr is not None:
+            client, _ = relogin_mgr.relogin(client, reason=f"启动校验失败: {type(e).__name__}: {e}")
+            return client
         raise FatalError(f"115 cookie 无效或已过期，请重新运行 login115.py：{type(e).__name__}: {e}") from e
     return client
 
@@ -378,7 +416,8 @@ def resp_brief(resp: dict) -> dict:
 
 def upload_small_one(client, limiter: RateLimiter, pause: Pause, reader,
                      path: str, size: int, sha1: str | None, pid: int, dst_path: str,
-                     max_bytes: int = 0, batch_ops: P115BatchOps | None = None) -> tuple[str, str, str | None, dict]:
+                     max_bytes: int = 0, batch_ops: P115BatchOps | None = None,
+                     relogin_mgr: CookieReloginManager | None = None) -> tuple[str, str, str | None, dict]:
     """对元数据/字幕/海报等小文件直接下载并上传到 115（不走秒传 initupload 流程）。
 
     通过本地 rclone serve http 读取完整内容后，调用 p115client.upload_file_sample 直传；
@@ -406,86 +445,116 @@ def upload_small_one(client, limiter: RateLimiter, pause: Pause, reader,
         upload_pid = batch_ops.ensure_dir(dirname, pid=pid)
         upload_dirname = ""
 
-    resp: dict = {}
-    for attempt in range(3):
-        pause.wait()
-        limiter.wait()
-        try:
-            resp = client.upload_file_sample(data, pid=upload_pid, filename=name, dirname=upload_dirname)
-            break
-        except Exception:
-            if attempt == 2:
-                raise
-            time.sleep(2 * (attempt + 1))
-    t2 = time.monotonic()
-    timing = f"t={t1 - t0:.1f}/{t2 - t1:.1f}"
+    relogged = False
+    while True:
+        seen_gen = relogin_mgr.generation if relogin_mgr is not None else 0
+        resp: dict = {}
+        for attempt in range(3):
+            pause.wait()
+            limiter.wait()
+            try:
+                resp = client.upload_file_sample(data, pid=upload_pid, filename=name, dirname=upload_dirname)
+                break
+            except Exception as e:
+                if relogin_mgr is not None and not relogged and LOGIN_PAT.search(str(e)):
+                    client, _ = relogin_mgr.relogin(client, seen_generation=seen_gen, reason=f"upload_file_sample: {e}")
+                    relogged = True
+                    break
+                if attempt == 2:
+                    raise
+                time.sleep(2 * (attempt + 1))
+        else:
+            pass
+        if relogged and not resp:
+            continue
+        t2 = time.monotonic()
+        timing = f"t={t1 - t0:.1f}/{t2 - t1:.1f}"
 
-    info["resp"] = resp_brief(resp) if isinstance(resp, dict) else {"raw": str(resp)[:200]}
-    data_obj = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
-    pickcode = (resp.get("pickcode") if isinstance(resp, dict) else None) or data_obj.get("pickcode") or data_obj.get("pick_code")
-    ok_state = bool(isinstance(resp, dict) and (resp.get("state") is True or resp.get("status") in (1, 2, True)))
-    text = str((resp.get("error") or resp.get("message") or resp.get("statusmsg") or "") if isinstance(resp, dict) else resp)
-    if ok_state:
-        return "uploaded", f"direct_upload {timing}", pickcode, info
-    detail = f"state={resp.get('state') if isinstance(resp, dict) else None} code={resp.get('errno') or resp.get('statuscode') if isinstance(resp, dict) else None} {text} {timing}".strip()
-    if RISK_PAT.search(text):
-        pause.hit(60)
-        return "error", f"risk: {detail}", None, info
-    if LOGIN_PAT.search(text):
-        raise FatalError(f"115 登录失效：{detail}")
-    return "error", detail, None, info
+        info["resp"] = resp_brief(resp) if isinstance(resp, dict) else {"raw": str(resp)[:200]}
+        data_obj = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
+        pickcode = (resp.get("pickcode") if isinstance(resp, dict) else None) or data_obj.get("pickcode") or data_obj.get("pick_code")
+        ok_state = bool(isinstance(resp, dict) and (resp.get("state") is True or resp.get("status") in (1, 2, True)))
+        text = str((resp.get("error") or resp.get("message") or resp.get("statusmsg") or "") if isinstance(resp, dict) else resp)
+        if ok_state:
+            return "uploaded", f"direct_upload {timing}", pickcode, info
+        code = resp.get("errno") or resp.get("statuscode") if isinstance(resp, dict) else None
+        detail = f"state={resp.get('state') if isinstance(resp, dict) else None} code={code} {text} {timing}".strip()
+        if RISK_PAT.search(text):
+            pause.hit(60)
+            return "error", f"risk: {detail}", None, info
+        if LOGIN_PAT.search(text) or str(code) in ("99", "990001"):
+            if relogin_mgr is not None and not relogged:
+                client, _ = relogin_mgr.relogin(client, seen_generation=seen_gen, reason=detail)
+                relogged = True
+                continue
+            raise FatalError(f"115 登录失效：{detail}")
+        return "error", detail, None, info
 
 
 def rapid_one(client, limiter: RateLimiter, pause: Pause, reader,
-              path: str, size: int, sha1: str, pid: int, dst_path: str) -> tuple[str, str, str | None, dict]:
+              path: str, size: int, sha1: str, pid: int, dst_path: str,
+              relogin_mgr: CookieReloginManager | None = None) -> tuple[str, str, str | None, dict]:
     """对单个文件发起秒传，返回 (status, msg, pickcode, info)。绝不发起真实上传。
 
     115 initupload 返回 status: 2=秒传成功；7=需要二次校验（sign_check 给出字节范围）；1=需要真实上传。
     info 为完整秒传参数：{"upload_init": 最终提交的参数（含 sign_key/sign_val）, "sign_check", "first", "resp"}。
     """
-    payload = build_payload(path, size, sha1, pid, dst_path)
-    info: dict = {"upload_init": payload}
+    relogged = False
+    while True:
+        payload = build_payload(path, size, sha1, pid, dst_path)
+        info: dict = {"upload_init": payload}
+        seen_gen = relogin_mgr.generation if relogin_mgr is not None else 0
 
-    def call() -> dict:
-        for attempt in range(3):  # 接口偶发 HTTP 401/网络错误，重试；每次都计入限速
-            pause.wait()
-            limiter.wait()
-            try:
-                return client.upload_init(dict(payload))
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(2 * (attempt + 1))
-        raise AssertionError("unreachable")
+        def call() -> dict:
+            nonlocal client, relogged
+            for attempt in range(3):  # 接口偶发 HTTP 401/网络错误，重试；每次都计入限速
+                pause.wait()
+                limiter.wait()
+                try:
+                    return client.upload_init(dict(payload))
+                except Exception as e:
+                    if relogin_mgr is not None and not relogged and LOGIN_PAT.search(str(e)):
+                        client, _ = relogin_mgr.relogin(client, seen_generation=seen_gen, reason=f"upload_init: {e}")
+                        relogged = True
+                        return client.upload_init(dict(payload))
+                    if attempt == 2:
+                        raise
+                    time.sleep(2 * (attempt + 1))
+            raise AssertionError("unreachable")
 
-    t = [time.monotonic()]
-    resp = call()
-    t.append(time.monotonic())
-    status = resp.get("status")
-    if status == 7:
-        info["first"] = resp_brief(resp)
-        info["sign_check"] = resp["sign_check"]
-        data = reader.read(path, resp["sign_check"])
-        t.append(time.monotonic())
-        payload["sign_key"] = resp["sign_key"]
-        payload["sign_val"] = sha1_hash(data).hexdigest().upper()
+        t = [time.monotonic()]
         resp = call()
         t.append(time.monotonic())
         status = resp.get("status")
-    info["resp"] = resp_brief(resp)
-    timing = "t=" + "/".join(f"{b - a:.1f}" for a, b in zip(t, t[1:]))
-    text = str(resp.get("statusmsg") or resp.get("error") or resp.get("message") or "")
-    if status == 2:
-        return "ok", timing, resp.get("pickcode"), info
-    if status == 1:
-        return "not_instant", f"需要真实上传，已放弃 {timing}", None, info
-    detail = f"status={status} code={resp.get('statuscode')} {text} {timing}".strip()
-    if RISK_PAT.search(text) or resp.get("statuscode") == 405:
-        pause.hit(60)
-        return "error", f"risk: {detail}", None, info
-    if LOGIN_PAT.search(text):
-        raise FatalError(f"115 登录失效：{detail}")
-    return "error", detail, None, info
+        if status == 7:
+            info["first"] = resp_brief(resp)
+            info["sign_check"] = resp["sign_check"]
+            data = reader.read(path, resp["sign_check"])
+            t.append(time.monotonic())
+            payload["sign_key"] = resp["sign_key"]
+            payload["sign_val"] = sha1_hash(data).hexdigest().upper()
+            resp = call()
+            t.append(time.monotonic())
+            status = resp.get("status")
+        info["resp"] = resp_brief(resp)
+        timing = "t=" + "/".join(f"{b - a:.1f}" for a, b in zip(t, t[1:]))
+        text = str(resp.get("statusmsg") or resp.get("error") or resp.get("message") or "")
+        if status == 2:
+            return "ok", timing, resp.get("pickcode"), info
+        if status == 1:
+            return "not_instant", f"需要真实上传，已放弃 {timing}", None, info
+        code = resp.get("statuscode") or resp.get("errno")
+        detail = f"status={status} code={resp.get('statuscode')} {text} {timing}".strip()
+        if RISK_PAT.search(text) or resp.get("statuscode") == 405:
+            pause.hit(60)
+            return "error", f"risk: {detail}", None, info
+        if LOGIN_PAT.search(text) or str(code) in ("99", "990001"):
+            if relogin_mgr is not None and not relogged:
+                client, _ = relogin_mgr.relogin(client, seen_generation=seen_gen, reason=detail)
+                relogged = True
+                continue
+            raise FatalError(f"115 登录失效：{detail}")
+        return "error", detail, None, info
 
 
 class RapidLog:
@@ -823,14 +892,21 @@ def cmd_run(args) -> int:
         return 0
 
     cookie_path = Path(args.cookie)
+    limiter, pause = RateLimiter(args.rate), Pause()
+    relogin_mgr = build_relogin_manager(
+        cookie_path,
+        getattr(args, "auth_cookie", ""),
+        getattr(args, "relogin_app", ""),
+        limiter=limiter,
+        pause=pause,
+    )
     try:
-        client = load_client(cookie_path)
+        client = load_client(cookie_path, relogin_mgr=relogin_mgr)
     except FatalError as e:
         log(f"[run] {e}")
         return 1
 
-    limiter, pause = RateLimiter(args.rate), Pause()
-    batch_ops = P115BatchOps(client, limiter, pause, fatal_cls=FatalError)
+    batch_ops = P115BatchOps(client, limiter, pause, fatal_cls=FatalError, relogin_mgr=relogin_mgr)
     small_batch_ops = batch_ops if hasattr(client, "fs_makedirs_app") else None
 
     # 2. 可选自动清空间保护（小号测大库，所有调用走全局 limiter/pause，强制显式白名单，与批量操作共用串行锁）
@@ -844,8 +920,9 @@ def cmd_run(args) -> int:
             return 1
         try:
             r_pwd = load_recycle_password(getattr(args, "recycle_pass_file", "") or None)
-            cleaner = SpaceCleaner(lambda: load_client(cookie_path), limiter, pause, args.dst_cid, wl, min_remain,
-                                   r_pwd, serial_lock=batch_ops.serial_lock, on_cleaned=batch_ops.clear_dir_cache)
+            cleaner = SpaceCleaner(lambda: load_client(cookie_path, relogin_mgr=relogin_mgr), limiter, pause,
+                                   args.dst_cid, wl, min_remain, r_pwd,
+                                   serial_lock=batch_ops.serial_lock, on_cleaned=batch_ops.clear_dir_cache)
             cleaner.ensure_space("启动前检查")
         except FatalError as e:
             log(f"[run] {e}")
@@ -874,11 +951,12 @@ def cmd_run(args) -> int:
             if use_direct:
                 st, msg, pc, info = upload_small_one(client, limiter, pause, reader, path, size, h,
                                                      args.dst_cid, args.dst_path, max_bytes=upload_small_max,
-                                                     batch_ops=small_batch_ops)
+                                                     batch_ops=small_batch_ops, relogin_mgr=relogin_mgr)
             else:
                 if not h:
                     return path, "no_hash", "无 SHA1，无法秒传", None, None
-                st, msg, pc, info = rapid_one(client, limiter, pause, reader, path, size, h, args.dst_cid, args.dst_path)
+                st, msg, pc, info = rapid_one(client, limiter, pause, reader, path, size, h, args.dst_cid, args.dst_path,
+                                              relogin_mgr=relogin_mgr)
         except FatalError as e:
             fatal.append(str(e))
             stop.set()
@@ -927,7 +1005,7 @@ def cmd_run(args) -> int:
             if hit_410_rows and cleaner and not stop.is_set():
                 log(f"[space] 本批有 {len(hit_410_rows)} 个文件触发空间不足(410)，立即清理并重试…")
                 cleaner.clean(f"触发 code=410 ({len(hit_410_rows)} 个文件)")
-                client = load_client(cookie_path)
+                client = load_client(cookie_path, relogin_mgr=relogin_mgr)
                 batch_ops.client = client
                 batch_ops.clear_dir_cache()
                 # 将 410 文件插回队头重试（最多重试一轮，防止死循环）
@@ -1339,17 +1417,45 @@ def cmd_batch(args) -> int:
     socket.setdefaulttimeout(DEFAULT_SOCKET_TIMEOUT)
     action = args.batch_cmd
     as_json = bool(getattr(args, "json_out", False))
+    cookie_path = Path(args.cookie)
+    limiter, pause = RateLimiter(args.rate), Pause()
+    relogin_mgr = build_relogin_manager(
+        cookie_path,
+        getattr(args, "auth_cookie", ""),
+        getattr(args, "relogin_app", ""),
+        limiter=limiter,
+        pause=pause,
+    )
+
+    if action == "relogin":
+        if relogin_mgr is None:
+            log("[batch relogin] 必须通过 --auth-cookie 或环境变量 GD115_AUTH_COOKIE 指定母 cookie 文件")
+            return 1
+        try:
+            new_client, new_cookie = relogin_mgr.relogin(None, reason="手动/脚本触发自动续登")
+            uid, ssoent, app = parse_cookie_meta(new_cookie)
+            res = {"ok": True, "user_id": uid or str(getattr(new_client, "user_id", "")),
+                   "ssoent": ssoent, "app": app, "cookie_file": str(cookie_path)}
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                log(f"[batch relogin] 续登成功 user_id={res['user_id']} app={res['app']} ({res['ssoent']}) -> {cookie_path}")
+            return 0
+        except (BatchError, FatalError, ValueError, OSError) as e:
+            log(f"[batch relogin] 失败：{e}")
+            return 1
+
     dry_run = bool(getattr(args, "dry_run", False)) if action == "mkdirs" else (not bool(getattr(args, "apply", False)))
 
     client = None
     if not dry_run:
         try:
-            client = load_client(Path(args.cookie))
+            client = load_client(cookie_path, relogin_mgr=relogin_mgr)
         except FatalError as e:
             log(f"[batch] {e}")
             return 1
 
-    ops = P115BatchOps(client, RateLimiter(args.rate), Pause(), fatal_cls=FatalError)
+    ops = P115BatchOps(client, limiter, pause, fatal_cls=FatalError, relogin_mgr=relogin_mgr)
     try:
         if action == "mkdirs":
             paths = list(args.path or [])
@@ -1490,7 +1596,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dst-cid", type=int, default=0, help="115 目标目录 ID（默认 0 = 根目录）")
     p.add_argument("--dst-path", default="", help="dst-cid 下的相对路径，不存在会自动创建")
     p.add_argument("--cookie", default=str(DEFAULT_COOKIE),
-                   help=f"115 cookie 文件（默认 {DEFAULT_COOKIE}，可用环境变量 GD115_COOKIE）")
+                   help=f"115 工作 cookie 文件（默认 {DEFAULT_COOKIE}，可用环境变量 GD115_COOKIE）")
+    p.add_argument("--auth-cookie", default=DEFAULT_AUTH_COOKIE,
+                   help="115 母 cookie 文件（可用环境变量 GD115_AUTH_COOKIE）；工作 cookie 失效时用不同设备端自动无感重登")
+    p.add_argument("--relogin-app", default="",
+                   help="自动重登目标工作端（如 wechatmini / os_linux；留空默认从原工作 cookie UID 自动识别）")
     p.add_argument("--rate", type=float, default=3.0, help=f"115 调用上限，次/秒（默认 3，最大 {MAX_RATE:g}）")
     p.add_argument("--workers", type=int, default=4, help="并发数（默认 4）")
     p.add_argument("--limit", type=int, default=0, help="本次最多处理 N 个，试跑用")
@@ -1537,12 +1647,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="仅更新标签与统计，不注入每行的“秒”复制按钮")
     p.set_defaults(func=cmd_html)
 
-    pb = sub.add_parser("batch", help="115 原生批量操作（mkdirs / move / rename / delete / plan）")
+    pb = sub.add_parser("batch", help="115 原生批量操作（mkdirs / move / rename / delete / plan / relogin）")
     bsub = pb.add_subparsers(dest="batch_cmd", required=True)
 
     def batch_common(sp):
         sp.add_argument("--cookie", default=str(DEFAULT_COOKIE),
-                        help=f"115 cookie 文件（默认 {DEFAULT_COOKIE}，可用环境变量 GD115_COOKIE）")
+                        help=f"115 工作 cookie 文件（默认 {DEFAULT_COOKIE}，可用环境变量 GD115_COOKIE）")
+        sp.add_argument("--auth-cookie", default=DEFAULT_AUTH_COOKIE,
+                        help="115 母 cookie 文件（可用环境变量 GD115_AUTH_COOKIE）；工作 cookie 失效时自动无感重登")
+        sp.add_argument("--relogin-app", default="",
+                        help="自动重登目标工作端（如 wechatmini / os_linux；留空默认从工作 cookie UID 自动识别）")
         sp.add_argument("--rate", type=float, default=3.0,
                         help=f"115 调用上限，次/秒（默认 3，最大 {MAX_RATE:g}）")
         sp.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出结果")
@@ -1594,6 +1708,10 @@ def build_parser() -> argparse.ArgumentParser:
     batch_common(bp)
     bp.add_argument("--file", required=True, help="批量计划 JSON 文件路径")
     bp.add_argument("--apply", action="store_true", help="实际执行计划（默认仅 dry-run 预览）")
+    bp.set_defaults(func=cmd_batch)
+
+    bp = bsub.add_parser("relogin", help="用母 cookie (--auth-cookie) 无感签发新的工作 cookie 并写回 --cookie")
+    batch_common(bp)
     bp.set_defaults(func=cmd_batch)
     return ap
 

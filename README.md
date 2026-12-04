@@ -9,6 +9,7 @@
 - **小号测大库自动清空间（`--auto-clean-below`）**：低于空间阈值或遇到 `code=410` 时，自动删除白名单测试目录并清空回收站，支持 PB 级全库无人值守验证，并支持 `--skip-sha1-file` 跳过 115 已有存量。
 - **HTML 115 标签与统计更新（`html --update-tags`）**：一键将目录清单 HTML 中的可秒文件打上简洁 `115` 标签，刷新顶部总览/分库统计卡片，并可选保留每行一键复制完整秒传参数按钮。
 - **115 原生批量操作（`batch` / `batch115.P115BatchOps`）**：基于 `p115client 0.0.9.7.8.3` 封装 `fs_makedirs_app`、`fs_move` + `fs_move_check_conflict`、`fs_rename`（跨目录全局每批 1,000）与 `fs_delete`，替代低效的逐个 FUSE 挂载重命名/移动/删除，内置全局限速、串行互斥锁、冲突预检与防悬空节点保护。
+- **双 Cookie 无人值守自动重登（`--auth-cookie`）**：基于 `p115client.login_another_app`，用独立闲置设备端的母 cookie 为工作端无感续签新 cookie 并 `0600` 原子回写磁盘，支持并发去重、异端防自踢校验与冷却防死循环。
 - **全程不下载大视频**：SHA1 由 Google Drive 直接提供；115 要求二次校验时，只读取它指定的一小段字节（通常几十到几百 KB）。
 
 ## 工作原理
@@ -148,7 +149,20 @@ rclone lsjson gd: --drive-root-folder-id <文件夹ID> --max-depth 1 --hash --ha
 | `os_linux` / `os_mac` / `os_windows` | 115生活 Linux / macOS / Windows 端 |
 | `tv` / `apple_tv` | 115生活 安卓电视端 / 苹果电视端 |
 
-完整列表见 `login115.py --help`。cookie 失效后，脚本会提示并停止，重新扫码即可。
+完整列表见 `login115.py --help`。cookie 失效后，脚本默认会提示并停止，重新扫码即可；**如需真正无人值守自动重登**，可准备一母一子两个**不同设备端**的 cookie：
+
+```bash
+# 1. 母 cookie（鉴权专用，几乎不发业务请求，例如 qipad / harmony）
+.venv/bin/python login115.py --app qipad --out ~/.config/gdrive-115-rapid/cookies-115-auth.txt
+
+# 2. 工作 cookie（业务专用，例如 wechatmini / os_linux，必须与母 cookie 不同端！）
+.venv/bin/python login115.py --app wechatmini --out ~/.config/gdrive-115-rapid/cookies-115.txt
+```
+
+后续运行 `run` 或 `batch` 时传入 `--auth-cookie ~/.config/gdrive-115-rapid/cookies-115-auth.txt`（或设置环境变量 `GD115_AUTH_COOKIE`）：
+- 启动校验或运行中途一旦工作 cookie 失效，自动调用 `login_another_app` 从母 cookie 无感签发新的工作 cookie 并 `0600` 原子回写，随后无缝重试当前请求；
+- 内置防踩坑保护：若母 cookie 与目标工作端是**同一个设备端**（`ssoent` 相同），或不属于同一 115 账号，会直接拒绝执行（避免同端签发 60 秒内把母 cookie 自己挤下线）；多线程并发失效仅触发一次签发，且带 60 秒冷却防死循环。
+- 也可随时手动/脚本触发一次续登：`gd115.py batch relogin --auth-cookie ~/.config/gdrive-115-rapid/cookies-115-auth.txt`。
 
 ## 第 4 步：使用
 
@@ -329,7 +343,9 @@ ops.batch_delete(delete_fids)                                        # 串行批
 |---|---|---|
 | `--dst-cid` | `0` | 115 目标目录 ID |
 | `--dst-path` | 空 | 目标相对路径，自动创建 |
-| `--cookie` | `~/.config/gdrive-115-rapid/cookies-115.txt` | 115 cookie 文件，也可用环境变量 `GD115_COOKIE` |
+| `--cookie` | `~/.config/gdrive-115-rapid/cookies-115.txt` | 115 工作 cookie 文件，也可用环境变量 `GD115_COOKIE` |
+| `--auth-cookie` | 空 | 115 母 cookie 文件（可用环境变量 `GD115_AUTH_COOKIE`），工作 cookie 失效时自动无感续登 |
+| `--relogin-app` | 自动识别 | 自动重登目标工作端（留空自动从原工作 cookie `UID` 解析，必须与母 cookie 不同端） |
 | `--rate` | `3` | 115 调用次数上限（次/秒），最大 5 |
 | `--workers` | `4` | 并发数 |
 | `--limit` | `0`（不限） | 本次最多处理多少个文件 |
@@ -349,7 +365,7 @@ ops.batch_delete(delete_fids)                                        # 串行批
 
 `scan` 参数：`--include`、`--exclude`、`--min-size`、`--fast-list`。`report` 参数：`--out`（CSV 输出目录）。
 `html` 参数：`--in`（必填）、`--out`、`--db`（可重复）、`--state-dir`、`--dst-cid`、`--update-tags`、`--extra-115-sha1`（可重复）、`--no-rapid-btn`。
-`batch` 参数：子命令 `mkdirs` / `move` / `rename` / `delete` / `plan`，共用 `--cookie`、`--rate`、`--json`（`move`/`rename`/`delete`/`plan` 默认 dry-run，加 `--apply` 才真正写入 115）。
+`batch` 参数：子命令 `mkdirs` / `move` / `rename` / `delete` / `plan` / `relogin`，共用 `--cookie`、`--auth-cookie`、`--relogin-app`、`--rate`、`--json`（`move`/`rename`/`delete`/`plan` 默认 dry-run，加 `--apply` 才真正写入 115）。
 
 ## 限速与风控
 

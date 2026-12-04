@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -23,6 +24,35 @@ from typing import Any
 
 RISK_PAT = re.compile(r"频繁|过快|稍后|风控|too many|rate limit", re.I)
 LOGIN_PAT = re.compile(r"登录|login|cookie", re.I)
+
+# 与 p115client.const.SSOENT_TO_APP 对齐，用于从 UID=<uid>_<ssoent>_<ts> 自动识别设备端
+SSOENT_TO_APP: dict[str, str] = {
+    "S1": "harmony",
+    "R2": "alipaymini",
+    "R1": "wechatmini",
+    "P3": "os_linux",
+    "P2": "os_mac",
+    "P1": "os_windows",
+    "O1": "qipad",
+    "N1": "qios",
+    "M1": "qandroid",
+    "I2": "apple_tv",
+    "I1": "tv",
+    "H3": "115ipad",
+    "H2": "bipad",
+    "H1": "ipad",
+    "F3": "115android",
+    "F2": "bandroid",
+    "F1": "android",
+    "D3": "115ios",
+    "D2": "bios",
+    "D1": "ios",
+    "A1": "web",
+}
+APP_TO_SSOENT: dict[str, str] = {v: k for k, v in SSOENT_TO_APP.items()}
+APP_TO_SSOENT["desktop"] = "A1"
+
+UID_COOKIE_RE = re.compile(r"(?:^|;\s*)UID=([^;\s]+)", re.I)
 
 MAX_MKDIR_DEPTH = 25
 MAX_MOVE_BATCH = 50_000
@@ -164,6 +194,204 @@ def parse_conflict_response(resp: Any) -> tuple[bool, set[str], list[dict]]:
     return has_conflict, conflict_fids, conflict_items
 
 
+def parse_cookie_meta(cookie_str: str) -> tuple[str | None, str | None, str | None]:
+    """从 115 cookie 字符串的 UID=<uid>_<ssoent>_<ts> 解析 (user_id, ssoent, app)。"""
+    m = UID_COOKIE_RE.search(cookie_str or "")
+    if not m:
+        return None, None, None
+    parts = m.group(1).split("_")
+    uid = parts[0] if parts and parts[0].isdigit() else None
+    ssoent = parts[1].upper() if len(parts) >= 2 and parts[1] else None
+    app = SSOENT_TO_APP.get(ssoent) if ssoent else None
+    return uid, ssoent, app
+
+
+def write_cookie_atomic(path: Path, cookie_str: str) -> None:
+    """以 0600 权限原子写入 cookie 文件（先写临时文件再替换，避免中途崩溃损坏原文件）。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(cookie_str.strip())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_cookie_str(client_obj: Any) -> str:
+    """从 P115Client 实例（或 dict/str）提取标准 '; ' 分隔 cookie 字符串。"""
+    if isinstance(client_obj, str):
+        return client_obj.strip()
+    if isinstance(client_obj, Mapping):
+        return "; ".join(f"{k}={v}" for k, v in client_obj.items() if v is not None)
+    cs = getattr(client_obj, "cookies_str", None)
+    if isinstance(cs, str) and cs.strip():
+        return cs.strip()
+    cookies = getattr(client_obj, "cookies", None)
+    if isinstance(cookies, Mapping):
+        return "; ".join(f"{k}={v}" for k, v in cookies.items() if v is not None)
+    return ""
+
+
+class CookieReloginManager:
+    """115 双 Cookie 无人值守自动重登管理器（基于 p115client.login_another_app）。
+
+    思路（来自 p115client 官方建议）：
+    - 母 cookie（auth_cookie_path）：绑定一个闲置设备端（如 qipad / harmony），几乎不发业务请求，极稳；
+    - 工作 cookie（work_cookie_path）：绑定另一个设备端（如 wechatmini / os_linux），负责秒传/批量操作；
+    - 当工作 cookie 失效时，用母 cookie 调用 login_another_app(app=工作端) 无感签发新工作 cookie，
+      原子回写到 work_cookie_path（权限 0600），多线程共享同一把锁与 generation 去重，避免并发风暴。
+
+    安全铁律：
+    1. 母 cookie 与目标工作端绝不能是同一个 ssoent 设备端（否则 115 会在 60 秒内把母 cookie 自己挤下线）；
+    2. 若两者均含 UID，必须属于同一个 115 账号（防大号/小号串写）；
+    3. 带冷却窗口（默认 60s），冷却期内重复失效立即报致命错误，杜绝死循环。
+    """
+
+    def __init__(
+        self,
+        work_cookie_path: Path,
+        auth_cookie_path: Path,
+        *,
+        target_app: str = "",
+        client_factory=None,
+        limiter=None,
+        pause=None,
+        fatal_cls: type[Exception] = BatchFatalError,
+        cooldown_seconds: float = 60.0,
+        clock=time.monotonic,
+        logger=None,
+    ):
+        self.work_cookie_path = Path(work_cookie_path)
+        self.auth_cookie_path = Path(auth_cookie_path)
+        self.explicit_target_app = (target_app or "").strip().lower()
+        self.client_factory = client_factory
+        self.limiter = limiter if limiter is not None else _NoopLimiter()
+        self.pause = pause if pause is not None else _NoopPause()
+        self.fatal_cls = fatal_cls
+        self.cooldown_seconds = float(cooldown_seconds)
+        self.clock = clock
+        self.logger = logger
+
+        self._lock = threading.Lock()
+        self.generation: int = 0
+        self._last_relogin_at: float = -1e9
+        self.relogin_count: int = 0
+
+    def _log(self, msg: str) -> None:
+        if self.logger:
+            self.logger(msg)
+
+    def _make_client(self, cookie_str: str):
+        if self.client_factory is not None:
+            return self.client_factory(cookie_str)
+        from p115client import P115Client
+        return P115Client(cookie_str)
+
+    def _resolve_and_validate(self, work_cookie_str: str, auth_cookie_str: str) -> tuple[str, str]:
+        auth_uid, auth_sso, auth_app = parse_cookie_meta(auth_cookie_str)
+        work_uid, work_sso, work_app = parse_cookie_meta(work_cookie_str)
+
+        if auth_uid and work_uid and auth_uid != work_uid:
+            raise self.fatal_cls(
+                f"母 cookie (uid={auth_uid}) 与工作 cookie (uid={work_uid}) 不属于同一 115 账号，拒绝自动重登"
+            )
+
+        target_app = self.explicit_target_app or work_app or ""
+        if not target_app:
+            raise self.fatal_cls(
+                "无法从工作 cookie 自动识别设备端，请通过 --relogin-app 显式指定（如 wechatmini / os_linux）"
+            )
+
+        target_sso = APP_TO_SSOENT.get(target_app)
+        if (auth_app and target_app == auth_app) or (auth_sso and target_sso and auth_sso == target_sso):
+            raise self.fatal_cls(
+                f"母 cookie 设备端 ({auth_app or auth_sso}) 与目标工作端 ({target_app}) 相同！"
+                f"同端签发会在 60 秒内把母 cookie 挤下线，请用不同 --app 分别扫码"
+            )
+        return target_app, (auth_app or auth_sso or "unknown")
+
+    def relogin(self, work_client=None, *, seen_generation: int | None = None, reason: str = "") -> tuple[Any, str]:
+        """线程安全地使用母 cookie 为工作端签发新 cookie 并原子写回磁盘。
+
+        返回 (更新后的 work_client, 新 cookie 字符串)。
+        """
+        with self._lock:
+            if seen_generation is not None and self.generation > seen_generation:
+                # 已被其他并发线程刚刷新完成，直接复用新 cookie
+                fresh_str = self.work_cookie_path.read_text(encoding="utf-8").strip() if self.work_cookie_path.exists() else ""
+                if work_client is not None and fresh_str and hasattr(work_client, "update_cookies"):
+                    work_client.update_cookies(fresh_str)
+                return work_client, fresh_str
+
+            now = self.clock()
+            if self.relogin_count > 0 and (now - self._last_relogin_at) < self.cooldown_seconds:
+                raise self.fatal_cls(
+                    f"115 自动重登触发过于频繁（距上次仅 {now - self._last_relogin_at:.1f}s < {self.cooldown_seconds:.0f}s），"
+                    f"已立即停止以防死循环（原因：{reason}）"
+                )
+
+            if not self.auth_cookie_path.exists():
+                raise self.fatal_cls(f"找不到母 cookie 文件：{self.auth_cookie_path}")
+            auth_cookie_str = self.auth_cookie_path.read_text(encoding="utf-8").strip()
+            if not auth_cookie_str:
+                raise self.fatal_cls(f"母 cookie 文件为空：{self.auth_cookie_path}")
+
+            work_cookie_str = ""
+            if work_client is not None:
+                work_cookie_str = _extract_cookie_str(work_client)
+            if not work_cookie_str and self.work_cookie_path.exists():
+                work_cookie_str = self.work_cookie_path.read_text(encoding="utf-8").strip()
+
+            target_app, auth_app_lbl = self._resolve_and_validate(work_cookie_str, auth_cookie_str)
+            self._log(f"[relogin] 检测到工作 cookie 失效（{reason or 'login expired'}），正通过母 cookie ({auth_app_lbl}) 自动签发 {target_app}…")
+
+            auth_client = self._make_client(auth_cookie_str)
+            if not hasattr(auth_client, "login_another_app"):
+                raise self.fatal_cls("当前 p115client 实例不支持 login_another_app")
+
+            self.pause.wait()
+            self.limiter.wait()
+            try:
+                if work_client is not None:
+                    new_client = auth_client.login_another_app(app=target_app, replace=work_client)
+                else:
+                    new_client = auth_client.login_another_app(app=target_app, replace=False)
+            except Exception as e:  # noqa: BLE001
+                raise self.fatal_cls(f"母 cookie 自动签发 {target_app} 失败（请检查母 cookie 是否过期）：{type(e).__name__}: {e}") from e
+
+            new_cookie_str = _extract_cookie_str(new_client)
+            if not new_cookie_str:
+                raise self.fatal_cls(f"login_another_app(app={target_app}) 未返回有效 cookie")
+
+            # 校验新 cookie 可用并原子落盘（0600 权限）
+            try:
+                _ = new_client.user_id, new_client.user_key
+            except Exception as e:  # noqa: BLE001
+                raise self.fatal_cls(f"新签发的 {target_app} cookie 校验失败：{type(e).__name__}: {e}") from e
+
+            write_cookie_atomic(self.work_cookie_path, new_cookie_str)
+            self.generation += 1
+            self.relogin_count += 1
+            self._last_relogin_at = self.clock()
+            self._log(f"[relogin] 自动重登成功！已签发新 {target_app} cookie 并原子保存至 {self.work_cookie_path} (gen={self.generation})")
+            return new_client, new_cookie_str
+
+
 class _NoopLimiter:
     def wait(self) -> None:
         return None
@@ -183,6 +411,7 @@ class P115BatchOps:
     - 所有 API 调用均过全局 limiter（<= 3~5 次/秒）与 pause（遇风控自动暂停 60s）
     - fs_move / fs_delete 共用 serial_lock 强制串行（115 严禁并发移动或并发删除）
     - fs_makedirs_app 带线程安全内存缓存，同目录仅调一次 115，幂等返回 cid
+    - 可选绑定 CookieReloginManager：遇登录失效时用母 cookie 自动无感重登并重试
     """
 
     def __init__(
@@ -193,6 +422,7 @@ class P115BatchOps:
         *,
         serial_lock: threading.Lock | None = None,
         fatal_cls: type[Exception] = BatchFatalError,
+        relogin_mgr: CookieReloginManager | None = None,
         retries: int = 3,
         sleep=time.sleep,
         risk_pause_seconds: float = 60.0,
@@ -202,6 +432,7 @@ class P115BatchOps:
         self.pause = pause if pause is not None else _NoopPause()
         self.serial_lock = serial_lock if serial_lock is not None else threading.Lock()
         self.fatal_cls = fatal_cls
+        self.relogin_mgr = relogin_mgr
         self.retries = max(1, int(retries))
         self.sleep = sleep
         self.risk_pause_seconds = risk_pause_seconds
@@ -216,17 +447,32 @@ class P115BatchOps:
             self.dir_cache.clear()
             self._known_cids = {0}
 
+    def _try_relogin(self, seen_gen: int, reason: str) -> bool:
+        if self.relogin_mgr is None:
+            return False
+        new_client, _ = self.relogin_mgr.relogin(self.client, seen_generation=seen_gen, reason=reason)
+        if new_client is not None:
+            self.client = new_client
+        return True
+
     def _call(self, op_name: str, fn, *args, **kwargs) -> dict:
         last_err: Exception | None = None
-        for attempt in range(self.retries):
+        fn_name = getattr(fn, "__name__", "")
+        relogged = False
+        for attempt in range(self.retries + 1):
+            seen_gen = self.relogin_mgr.generation if self.relogin_mgr is not None else 0
+            cur_fn = getattr(self.client, fn_name, fn) if (relogged and fn_name and self.client is not None) else fn
             self.pause.wait()
             self.limiter.wait()
             try:
-                resp = fn(*args, **kwargs)
+                resp = cur_fn(*args, **kwargs)
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 msg = str(e)
                 if LOGIN_PAT.search(msg):
+                    if not relogged and self._try_relogin(seen_gen, f"{op_name}: {msg}"):
+                        relogged = True
+                        continue
                     raise self.fatal_cls(f"115 登录失效 ({op_name}): {e}") from e
                 if RISK_PAT.search(msg):
                     self.pause.hit(self.risk_pause_seconds)
@@ -241,6 +487,9 @@ class P115BatchOps:
             err_txt = str(resp.get("error") or resp.get("message") or resp.get("statusmsg") or "")
             errno = resp.get("errno") or resp.get("errNo") or resp.get("statuscode") or resp.get("code")
             if LOGIN_PAT.search(err_txt) or str(errno) in ("99", "990001"):
+                if not relogged and self._try_relogin(seen_gen, f"{op_name}: errno={errno} {err_txt}"):
+                    relogged = True
+                    continue
                 raise self.fatal_cls(f"115 登录失效 ({op_name}): errno={errno} {err_txt}".strip())
 
             is_risk = bool(RISK_PAT.search(err_txt) or str(errno) == "405")

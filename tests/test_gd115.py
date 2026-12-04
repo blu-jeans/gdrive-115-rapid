@@ -741,6 +741,115 @@ class BatchOpsTest(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class AutoReloginTest(unittest.TestCase):
+    class FakeWorkClient:
+        def __init__(self, cookie_str, responses=None, delete_responses=None):
+            self.cookies_str = cookie_str
+            self.user_id = gd115.parse_cookie_meta(cookie_str)[0] or "10001"
+            self.user_key = "uk_test"
+            self.responses = list(responses or [])
+            self.delete_responses = list(delete_responses or [])
+            self.updated = []
+
+        def update_cookies(self, new_str):
+            self.cookies_str = new_str
+            self.updated.append(new_str)
+
+        def upload_init(self, payload):
+            return self.responses.pop(0)
+
+        def fs_delete(self, fids):
+            return self.delete_responses.pop(0)
+
+    class FakeAuthClient:
+        def __init__(self, auth_cookie_str, minted_cookie_str, calls):
+            self.cookies_str = auth_cookie_str
+            self.minted_cookie_str = minted_cookie_str
+            self.calls = calls
+
+        def login_another_app(self, app=None, replace=False):
+            self.calls.append((app, replace is not False))
+            if replace and hasattr(replace, "update_cookies"):
+                replace.update_cookies(self.minted_cookie_str)
+                return replace
+            return AutoReloginTest.FakeWorkClient(self.minted_cookie_str)
+
+    def test_parse_cookie_meta(self):
+        self.assertEqual(
+            gd115.parse_cookie_meta("CID=abc; UID=25879017_R1_1796390000; SEID=xyz"),
+            ("25879017", "R1", "wechatmini"),
+        )
+        self.assertEqual(
+            gd115.parse_cookie_meta("UID=25879017_O1_1796390000"),
+            ("25879017", "O1", "qipad"),
+        )
+
+    def test_same_device_and_cross_account_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            work_p = Path(d, "work.txt")
+            auth_p = Path(d, "auth.txt")
+            # 同端防自踢（都是 R1 = wechatmini）
+            work_p.write_text("UID=10001_R1_1; CID=a", encoding="utf-8")
+            auth_p.write_text("UID=10001_R1_2; CID=b", encoding="utf-8")
+            mgr = gd115.CookieReloginManager(work_p, auth_p, fatal_cls=gd115.FatalError)
+            with self.assertRaises(gd115.FatalError):
+                mgr.relogin(None)
+
+            # 不同账号防串写
+            auth_p.write_text("UID=99999_O1_2; CID=b", encoding="utf-8")
+            mgr2 = gd115.CookieReloginManager(work_p, auth_p, fatal_cls=gd115.FatalError)
+            with self.assertRaises(gd115.FatalError):
+                mgr2.relogin(None)
+
+    def test_rapid_and_batch_auto_relogin_with_generation_dedupe_and_cooldown(self):
+        with tempfile.TemporaryDirectory() as d:
+            work_p = Path(d, "work.txt")
+            auth_p = Path(d, "auth.txt")
+            work_p.write_text("UID=10001_R1_100; CID=old", encoding="utf-8")
+            auth_p.write_text("UID=10001_O1_100; CID=auth", encoding="utf-8")
+            minted = "UID=10001_R1_200; CID=fresh"
+            auth_calls = []
+            now = [100.0]
+
+            mgr = gd115.CookieReloginManager(
+                work_p,
+                auth_p,
+                client_factory=lambda s: self.FakeAuthClient(s, minted, auth_calls),
+                fatal_cls=gd115.FatalError,
+                cooldown_seconds=60.0,
+                clock=lambda: now[0],
+            )
+            work_cli = self.FakeWorkClient(
+                "UID=10001_R1_100; CID=old",
+                responses=[{"status": 0, "statusmsg": "请重新登录"}, {"status": 2, "pickcode": "pc_ok"}],
+                delete_responses=[{"state": False, "errno": 99, "error": "请重新登录"}, {"state": True}],
+            )
+            data = b"abcd" * 16
+            h = sha1(data).hexdigest()
+            st, _, pc, _ = gd115.rapid_one(
+                work_cli, fast_limiter(), gd115.Pause(), FakeReader(data), "a.mkv", len(data), h, 0, "",
+                relogin_mgr=mgr,
+            )
+            self.assertEqual((st, pc), ("ok", "pc_ok"))
+            self.assertEqual(auth_calls, [("wechatmini", True)])
+            self.assertEqual(work_p.read_text(encoding="utf-8"), minted)
+
+            # 并发去重：如果其他线程拿着旧 generation=0 再调用 relogin，不重复调 login_another_app
+            mgr.relogin(work_cli, seen_generation=0)
+            self.assertEqual(len(auth_calls), 1)
+
+            # 冷却期内用新 generation=1 再次失效 -> 立即报 FatalError 防死循环
+            with self.assertRaises(gd115.FatalError):
+                mgr.relogin(work_cli, seen_generation=1)
+
+            # 冷却期过后，batch_delete 遇登录失效同样自动无感重登并重试成功
+            now[0] += 120.0
+            ops = gd115.P115BatchOps(work_cli, fast_limiter(), gd115.Pause(), fatal_cls=gd115.FatalError, relogin_mgr=mgr)
+            res = ops.batch_delete(["1", "2"])
+            self.assertEqual(res["deleted"], 2)
+            self.assertEqual(len(auth_calls), 2)
+
+
 class CliTest(unittest.TestCase):
     def test_rate_cap(self):
         with self.assertRaises(SystemExit):
